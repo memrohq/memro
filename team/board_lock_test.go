@@ -11,12 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
-// Hold the real board in a separate process. The parent kills this process
-// only after the assignment has been acknowledged and while it owns the lock.
+// The parent kills this host while it owns the board lock, either after
+// an acknowledged assignment or between a pairing checkpoint and reply.
 func TestBoardWriterHelper(t *testing.T) {
 	if os.Getenv("MEMRO_BOARD_TEST_CHILD") != "1" {
 		return
@@ -26,6 +27,34 @@ func TestBoardWriterHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
+	if fp := os.Getenv("MEMRO_TEST_PAIR_DEVICE"); fp != "" {
+		host, cert, _ := fixture(t, coordinator{})
+		host.mu.Lock()
+		host.board = b
+		host.mu.Unlock()
+		code, err := host.inviteAs("tablet", fp, "ada")
+		if err != nil {
+			t.Fatal(err)
+		}
+		host.mu.Lock()
+		persist := b.persist
+		b.persist = func(next boardState) error {
+			if err := persist(next); err != nil {
+				return err
+			}
+			if next.History[len(next.History)-1].Action == "paired" {
+				fmt.Println("committed")
+				var input [1]byte
+				os.Stdin.Read(input[:]) // no reply before the parent kills the host
+			}
+			return nil
+		}
+		host.mu.Unlock()
+		// Private pipe to the test client. Never put the invitation in a log.
+		fmt.Println(invitation(host.addr, host.project, cert, code))
+		select {}
+	}
+
 	g := gateway{project: "shop", now: time.Now, board: b}
 	result, err := g.boardCommand(nil, operation{Action: "assign", Path: "form", Revision: 1, Ref: "ben"})
 	if err != nil || result.Revision != 2 {
@@ -45,8 +74,8 @@ func planFile(t *testing.T) string {
 	return file
 }
 
-func TestBoardWriterCrashRecovery(t *testing.T) {
-	file := planFile(t)
+func crashBoardWriter(t *testing.T, file, device string, pair func(string)) {
+	t.Helper()
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -56,6 +85,7 @@ func TestBoardWriterCrashRecovery(t *testing.T) {
 	cmd := exec.CommandContext(ctx, binary, "-test.run=^TestBoardWriterHelper$")
 	cmd.Dir = filepath.Dir(file)
 	cmd.Env = []string{"MEMRO_BOARD_TEST_CHILD=1", "HOME=" + cmd.Dir, "USERPROFILE=" + cmd.Dir, "MEMRO_HOME=" + cmd.Dir, "SystemRoot=" + os.Getenv("SystemRoot")}
+	cmd.Env = append(cmd.Env, "MEMRO_TEST_PAIR_DEVICE="+device)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -76,11 +106,19 @@ func TestBoardWriterCrashRecovery(t *testing.T) {
 			cmd.Wait()
 		}
 	}()
-	line, err := bufio.NewReader(stdout).ReadString('\n')
-	if err != nil || line != "assigned\n" {
+	output := bufio.NewScanner(stdout)
+	marker := "assigned"
+	if pair != nil {
+		if !output.Scan() {
+			t.Fatal("no test invitation")
+		}
+		pair(output.Text())
+		marker = "committed"
+	}
+	if !output.Scan() || output.Text() != marker {
 		cancel()
 		cmd.Wait()
-		t.Fatalf("writer did not confirm assignment: %q %v %s", line, err, stderr.String())
+		t.Fatalf("writer did not reach %s: %v %s", marker, output.Err(), stderr.String())
 	}
 	if _, unlock, err := openBoard(file, "shop"); err == nil {
 		unlock()
@@ -93,6 +131,11 @@ func TestBoardWriterCrashRecovery(t *testing.T) {
 		t.Fatalf("expected abrupt exit: %v %v", err, ctx.Err())
 	}
 
+}
+
+func TestBoardWriterCrashRecovery(t *testing.T) {
+	file := planFile(t)
+	crashBoardWriter(t, file, "", nil)
 	b, release, err := openBoard(file, "shop")
 	if err != nil {
 		t.Fatalf("cannot resume after writer death: %v", err)
@@ -105,6 +148,52 @@ func TestBoardWriterCrashRecovery(t *testing.T) {
 	reply, err := g.boardCommand(nil, operation{Action: "assign", Path: "form", Revision: 1, Ref: "cam"})
 	if err != nil || reply.Result != "stale revision" || len(b.History) != 1 {
 		t.Fatalf("replayed old assignment: %v %v", reply, err)
+	}
+}
+
+func TestPairCrashBeforeReply(t *testing.T) {
+	file := planFile(t)
+	device, err := identity("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := fingerprint(device.Certificate[0])
+	result := make(chan error, 1)
+	crashBoardWriter(t, file, fp, func(invite string) {
+		addr, _, ok := strings.Cut(invite, "/")
+		if !ok || !strings.HasPrefix(addr, "127.0.0.1:") || addr == "127.0.0.1:47817" {
+			t.Fatal("expected loopback host")
+		}
+		go func() {
+			_, err := connect(addr, "shop", device, invite)
+			result <- err
+		}()
+	})
+	if err := <-result; err != denied {
+		t.Fatal("lost reply was mistaken for success or a safe retry", err)
+	}
+	b, closeBoard, err := openBoard(file, "shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeBoard()
+	if len(b.History) != 2 || b.History[0].Action != "invite" || b.History[1].Action != "paired" ||
+		b.History[1].Device != "tablet" || b.History[1].Person != "ada" {
+		t.Fatal("lost or repeated pairing checkpoint")
+	}
+	host, cert, _ := fixture(t, coordinator{})
+	host.mu.Lock()
+	host.board = b
+	host.mu.Unlock()
+	if got, err := host.revoke("tablet"); err != nil || got != "unknown member" {
+		t.Fatal("previous session was restored", got, err)
+	}
+	code, err := host.inviteAs("tablet", fp, "ada")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connect(host.addr, host.project, device, invitation(host.addr, host.project, cert, code)); err != nil {
+		t.Fatal("could not pair again after approval", err)
 	}
 }
 
