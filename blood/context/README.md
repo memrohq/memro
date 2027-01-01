@@ -33,8 +33,15 @@ Docker mode or a search failure returns no optional context. Unset the variable
 to restore normal recall. The CLI's explicit history search is unchanged.
 
 The selector examines up to 20 scoped search hits, in order. A note must
-match two distinct task terms, or one for a one-term query. Certain English
-negations suppress the batch. Only approved IDs and text fit into the
+match one term for a one-term query, two for two to four terms, and three
+for longer queries. Each standalone number in the task must match. For
+a count followed by “clips” or “videos”, optionally with one modifier,
+the two plural nouns can match. Singular “clip” stays literal in CSS queries.
+English negations usually suppress the batch. A request like “verify login
+without creating a session” can use a note ending in “before creating a
+session” when its preceding text matches the task. The selector compares
+words, so it cannot verify the truth of that prerequisite.
+Only approved IDs and text fit into the
 approximately 300-token budget (1,200 bytes). This heuristic can miss
 paraphrases and mixed requests. The authenticated `/context` route first filters by project, reviewed ID,
 audience and local record shape. It builds a keyword index only over eligible
