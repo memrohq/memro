@@ -190,12 +190,14 @@ func TestRevocationAndExpiryDropWorkingState(t *testing.T) {
 		t.Fatal("revoke failed")
 	}
 	b := addDevice(t, g, cert, "ada", "pc")
-	action(t, b, "start form 2", "granted")
+	action(t, b, "start form 2", "check prior work")
+	action(t, b, "start form 2 checked", "granted")
 	g.mu.Lock()
 	g.now = func() time.Time { return time.Now().Add(61 * time.Second) }
 	g.mu.Unlock()
 	action(t, b, "submit form 3 test-late", "no live assignment")
 	action(t, b, "renew form 3", "not ready on this device")
+	action(t, b, "start form 3", "check prior work")
 }
 
 func TestSuspensionCoversAllDevicesAndPendingInvites(t *testing.T) {

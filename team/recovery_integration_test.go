@@ -74,7 +74,8 @@ func exerciseTicketRecovery(t *testing.T, c coordinator) {
 	if got, err := g.revoke("cam-first"); err != nil || got != "revoked" {
 		t.Fatal(got, err)
 	}
-	action(t, people["cam2"], "start session 2", "granted")
+	action(t, people["cam2"], "start session 2", "check prior work")
+	action(t, people["cam2"], "start session 2 checked", "granted")
 	if _, err := people["cam"].request(operation{Action: "submit", Path: "session", Revision: 3, Ref: "test-late"}); err == nil {
 		t.Fatal("revoked worker submitted replacement's work")
 	}
@@ -104,8 +105,12 @@ func exerciseTicketRecovery(t *testing.T, c coordinator) {
 	// The old host disappeared mid-correction. Its claim still blocks,
 	// but a new pairing (even with the same alias) cannot inherit it.
 	action(t, fresh["ben"], "submit password 5 test-old", "no live assignment")
-	action(t, fresh["ben"], "start password 5", "blocked")
-	action(t, fresh["ben2"], "start password 5", "blocked")
+	warn := action(t, fresh["ben"], "start password 5", "check prior work")
+	if len(warn.Claims) != 0 || !strings.Contains(warn.View, "ben-first") || !strings.Contains(warn.View, "start password v5 checked") {
+		t.Fatalf("missing recovery instructions or unexpected grant: %+v", warn)
+	}
+	action(t, fresh["ben"], "start password 5 checked", "blocked")
+	action(t, fresh["ben2"], "start password 5 checked", "blocked")
 	old, err := c.active()
 	if err != nil || len(old) != 1 || old[0].Resource != "shop/server/password" {
 		t.Fatal("expected only the interrupted password claim", err)
@@ -114,7 +119,12 @@ func exerciseTicketRecovery(t *testing.T, c coordinator) {
 	if err := c.release(old[0].Resource, old[0].Session, old[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	action(t, fresh["ben2"], "start password 5", "granted")
+	action(t, fresh["ben2"], "start password 5", "check prior work")
+	if rows, err := c.active(); err != nil || len(rows) != 0 {
+		t.Fatal("unchecked start acquired a claim", rows, err)
+	}
+	action(t, fresh["ben2"], "start password 5 checked", "granted")
+	action(t, fresh["ben"], "start password 5 checked", "stale revision")
 	action(t, fresh["ben2"], "submit password 6 test-fixed", "updated")
 	action(t, fresh["lee"], "approve password 3", "stale revision")
 	action(t, fresh["dan"], "start endpoint 1", "not ready on this device")

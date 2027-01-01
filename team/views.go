@@ -17,8 +17,8 @@ import (
 type card struct {
 	ticket
 	progress
-	Assignee, Due string
-	Blockers      []string
+	Assignee, Due, Recovery string
+	Blockers                []string
 }
 type lane struct {
 	Name  string
@@ -46,6 +46,7 @@ func (g *gateway) snapshot() screen {
 		stages[t.ID] = r
 		c := card{ticket: t, progress: r}
 		c.Assignee = r.Owner
+		c.Recovery = b.recoveryNotice(t, r)
 		if x.device != nil {
 			c.Due = x.device.name + " until " + x.until.UTC().Format(time.RFC3339)
 		}
@@ -110,6 +111,9 @@ func (g *gateway) view(tab string) string {
 				} else if len(c.After) > 0 {
 					fmt.Fprintf(&text, "    after %s\n", strings.Join(c.After, ", "))
 				}
+				if c.Recovery != "" {
+					fmt.Fprintf(&text, "    %s\n", c.Recovery)
+				}
 				if c.Due != "" {
 					fmt.Fprintf(&text, "    %s\n", c.Due)
 				}
@@ -145,7 +149,13 @@ func parseTicket(args []string) (operation, bool) {
 			return operation{}, false
 		}
 		op.Ref = args[3]
-	case "start", "renew", "pause", "approve", "changes":
+	case "start":
+		if len(args) == 4 && args[3] == "checked" {
+			op.Ref = args[3]
+		} else if len(args) != 3 {
+			return operation{}, false
+		}
+	case "renew", "pause", "approve", "changes":
 		if len(args) != 3 {
 			return operation{}, false
 		}
