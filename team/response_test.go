@@ -82,7 +82,14 @@ func TestRevocationDuringSlowResponse(t *testing.T) {
 		t.Fatal("response did not start")
 	}
 	revoked := make(chan string, 1)
-	go func() { revoked <- g.revoke("viewer") }()
+	go func() {
+		got, err := g.revoke("viewer")
+		if err != nil {
+			revoked <- err.Error()
+			return
+		}
+		revoked <- got
+	}()
 	select {
 	case result := <-revoked:
 		if result != "revoked" {

@@ -74,7 +74,9 @@ func exerciseTickets(t *testing.T, c coordinator) {
 		people[name] = addDevice(t, g, cert, name, name+"-laptop")
 	}
 	other := addDevice(t, g, cert, "ada", "ada-desktop")
-	g.setLocked(true)
+	if _, err := g.setLocked(true); err != nil {
+		t.Fatal(err)
+	}
 	action(t, people["dan"], "start endpoint 1", "not ready on this device")
 	action(t, people["eve"], "start journey 1", "not ready on this device")
 	action(t, people["viv"], "start form 1", "not assigned")
@@ -169,7 +171,9 @@ func TestBoardMembershipAndOutage(t *testing.T) {
 	if got := action(t, b, "board", "board").View; !strings.Contains(got, "form  v1") {
 		t.Fatal(got)
 	}
-	g.revoke("phone")
+	if got, err := g.revoke("phone"); err != nil || got != "revoked" {
+		t.Fatal(got, err)
+	}
 	if _, err := b.send("board", ""); err == nil {
 		t.Fatal("revoked read")
 	}
@@ -179,7 +183,7 @@ func TestRevocationAndExpiryDropWorkingState(t *testing.T) {
 	g, cert := boardFixture(t, engine(t, false))
 	a := addDevice(t, g, cert, "ada", "mac")
 	action(t, a, "start form 1", "granted")
-	if g.revoke("mac") != "revoked" {
+	if got, err := g.revoke("mac"); err != nil || got != "revoked" {
 		t.Fatal("revoke failed")
 	}
 	b := addDevice(t, g, cert, "ada", "pc")

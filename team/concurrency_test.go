@@ -107,7 +107,7 @@ func exerciseTeams(t *testing.T, local coordinator) {
 			}
 			want(t, clients[next], "release", paths[winner], "not owned")
 			want(t, clients[winner], "check", paths[winner], "held")
-			if got := g.revoke(names[winner]); got != "revoked" {
+			if got, err := g.revoke(names[winner]); err != nil || got != "revoked" {
 				t.Fatal(got)
 			}
 			want(t, clients[next], "claim", paths[winner], "granted")

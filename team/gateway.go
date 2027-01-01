@@ -89,7 +89,7 @@ type gateway struct {
 
 // Only the host terminal can change enrollment. Pair and invite take the
 // same lock, so an invitation is either paired or cancelled at this boundary.
-func (g *gateway) setLocked(locked bool) int {
+func (g *gateway) setLocked(locked bool) (int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.locked = locked
@@ -106,11 +106,9 @@ func (g *gateway) setLocked(locked bool) int {
 		}
 	}
 	if locked {
-		g.record(nil, "lock", "")
-	} else {
-		g.record(nil, "unlock", "")
+		return cancelled, g.record(nil, "lock", "")
 	}
-	return cancelled
+	return cancelled, g.record(nil, "unlock", "")
 }
 
 // A paired device may be disconnected. Never display tickets or fingerprints.
@@ -186,23 +184,25 @@ func (g *gateway) inviteAs(name, fp, person string) (string, error) {
 
 // Invalidate first. A coordinator failure can leave a short blocking lease,
 // never an authorization to keep using this gateway.
-func (g *gateway) revoke(name string) string {
+func (g *gateway) revoke(name string) (string, error) {
 	g.mu.Lock()
 	var target *member
+	var saveErr error
 	for fp, m := range g.members {
 		if m.name == name {
 			target = m
 			g.leave(m)
-			g.record(m, "revoke", "")
+			saveErr = g.record(m, "revoke", "")
 			delete(g.members, fp)
 			break
 		}
 	}
 	g.mu.Unlock()
 	if target == nil {
-		return "unknown member"
+		return "unknown member", nil
 	}
-	return g.releaseRevoked([]*member{target})
+	// Release even if the checkpoint failed. The session is already invalid.
+	return g.releaseRevoked([]*member{target}), saveErr
 }
 
 func (g *gateway) releaseRevoked(devices []*member) string {
