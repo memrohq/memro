@@ -7,8 +7,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { tempDir } from "../test-support/temp.js";
 import { sqliteAvailable } from "../src/light-store.js";
-import { runSoak } from "../bench/endurance/soak.mjs";
+import { meetsRoundCoverage, runSoak } from "../bench/endurance/soak.mjs";
 import { evaluate } from "../bench/endurance/coding.mjs";
+
+test("99% requires full coverage on short runs and rounds up at the daily boundary", () => {
+  assert.equal(meetsRoundCoverage(0, 1, 10000), false);
+  assert.equal(meetsRoundCoverage(1, 1, 10000), true);
+  assert.equal(meetsRoundCoverage(1, 2, 1000), false);
+  assert.equal(meetsRoundCoverage(1, 11, 10000), false);
+  assert.equal(meetsRoundCoverage(2, 11, 10000), true);
+  assert.equal(meetsRoundCoverage(98, 100, 1000), false);
+  assert.equal(meetsRoundCoverage(99, 100, 1000), true);
+  assert.equal(meetsRoundCoverage(8553, 86400, 10000), false);
+  assert.equal(meetsRoundCoverage(8554, 86400, 10000), true);
+});
 
 test("a ten-session race preserves ownership and keyed saves across a forced restart",
   { skip: !sqliteAvailable() }, async () => {

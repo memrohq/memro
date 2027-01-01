@@ -97,6 +97,13 @@ async function audit(home, receipts) {
   } finally { db.close(); }
 }
 
+// The first round starts immediately, even for a partial final interval.
+// Compare integer counts so the 99% requirement never rounds down.
+export function meetsRoundCoverage(rounds, seconds, interval) {
+  const scheduled = Math.ceil(seconds * 1000 / interval);
+  return rounds > 0 && scheduled > 0 && rounds * 100 >= scheduled * 99;
+}
+
 export async function runSoak({ out, seconds = 86400, interval = 10000, restartEvery = 360 }) {
   if (!sqliteAvailable()) throw Error("Endurance requires node:sqlite.");
   for (const [key, n, min, max] of [["seconds", seconds, 1, 86400], ["interval", interval, 100, 30000],
@@ -208,7 +215,7 @@ export async function runSoak({ out, seconds = 86400, interval = 10000, restartE
     state.inspected = await audit(home, receipts);
     state.elapsedMs = Date.now() - started;
     if (state.state !== "stopped") {
-      assert.ok(state.rounds && state.gaps === 0 && state.rounds >= Math.floor(seconds * 1000 / interval * .99),
+      assert.ok(state.gaps === 0 && meetsRoundCoverage(state.rounds, seconds, interval),
         "Interrupted run or insufficient round coverage");
       state.state = "passed";
     }
