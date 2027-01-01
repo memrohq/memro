@@ -9,17 +9,62 @@ priv fn field(row: std.json.Value, key: str) -> str {
     (row.get(key) ?? return "").as_str() ?? ""
 }
 
-priv fn call(s: Server, route: str, body: str = "", status: u16 = 200) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+// One budget covers all attempts, waits and any read-back. Close each
+// response before sleeping so a busy coordinator gets its socket back.
+priv fn send(s: Server, route: str, body: str, deadline: u64) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     provide { http.TlsNone, http.LiteralLookup } {
         let url = "http://127.0.0.1:${s.port}$route"
-        let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
-        let auth = req.with_bearer(s.token) ?? return .Null
-        let stream = http.HttpStream.open(auth, .{allow_http: true, allow_private_ips: true}) ?? return .Null
-        defer http.HttpStream.close(move stream)
-        if stream.status() != status { return .Null }
-        let text = stream.read_all_text() ?? return .Null
-        std.json.Value.parse(text) ?? .Null
+        for attempt in 0..9 {
+            let now = std.sys.Clock.now()
+            if now + 1000000 > deadline { return .Null }
+            let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
+            let auth = req.with_bearer(s.token) ?? return .Null
+            let timed = auth.with_timeout(.{total_ms: (deadline-now)/1000000})
+            let delay = 0u64
+            {
+                let stream = http.HttpStream.open(timed, .{allow_http: true, allow_private_ips: true}) ?? return .Null
+                defer http.HttpStream.close(move stream)
+                let row = std.json.Value.parse(stream.read_all_text() ?? return .Null) ?? return .Null
+                if stream.status() == 200 { return row }
+                if stream.status() != 503 { return .Null }
+                if !body.is_empty() && field(row,"code") == "outcome_unknown" { return row }
+                if attempt == 8 || field(row,"code") != "queue_full" || (row.get("accepted") ?? .Null) != .Bool(false) { return .Null }
+                delay = http.parse_retry_after_secs(stream.header("retry-after") ?? return .Null) ?? return .Null
+            }
+            if delay > 30 || std.sys.Clock.now() + delay*1000000000 >= deadline { return .Null }
+            std.time.sleep(std.time.Duration { ns: delay.to_i64()*1000000000 })
+        }
+        .Null
     }
+}
+
+priv fn call(s: Server, route: str, body: str = "") -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let deadline = std.sys.Clock.now() + 30000000000u64
+    let row = send(s,route,body,deadline)
+    if field(row,"code") != "outcome_unknown" { return row }
+    // Never resubmit an uncertain mutation. Only a matching durable note
+    // proves a save. Lease disappearance alone cannot prove handoff or ack.
+    let original = std.json.Value.parse(body) ?? return .Null
+    let save = field(original,"save_id")
+    if !save.is_empty() && field(row,"save_id") == save {
+        let key = field(original,"content")
+        let found = send(s,"/search?query=$key&project_id=load&limit=1","",deadline)
+        let hit = (found.get("results") ?? return .Null).at(0) ?? return .Null
+        if field(hit,"save_id") == save && field(hit,"content") == key && field(hit,"project_id") == "load" { return hit }
+    }
+    let lease = field(original,"lease_id")
+    if !lease.is_empty() && field(row,"lease_id") == lease {
+        let active = send(s,"/coordination/active","",deadline)
+        let claims = active.get("claims") ?? return .Null
+        for i in 0..claims.len() {
+            if field(claims.at(i) ?? return .Null,"lease_id") == lease {
+                std.sys.Stdio.write_err_bytes("$route uncertain, original lease still present\n") ?? ()
+                return .Null
+            }
+        }
+        std.sys.Stdio.write_err_bytes("$route uncertain, lease absent without receipt\n") ?? ()
+    }
+    .Null
 }
 
 priv fn ok(row: std.json.Value, key: str) -> bool {
@@ -27,7 +72,7 @@ priv fn ok(row: std.json.Value, key: str) -> bool {
 }
 
 // A different session must receive exactly the pending work and acknowledge it.
-priv fn workload(s: Server, agent: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn workload(s: Server, agent: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
     let key = "sample${agent}end"
     let path = "test/$key"
     let t0 = std.sys.Clock.now()
@@ -35,7 +80,8 @@ priv fn workload(s: Server, agent: u64) -> u8 needs { std.sys.Net, std.sys.Poll,
     let t1 = std.sys.Clock.now()
     let lease = field(claim,"lease_id")
     if !ok(claim,"granted") || lease.is_empty() { return 11 }
-    let note = call(s,"/memory","{\"content\":\"$key\",\"project_id\":\"load\"}")
+    let save = (std.Uuid.v4() ?? return 12).text()
+    let note = call(s,"/memory","{\"save_id\":\"$save\",\"content\":\"$key\",\"project_id\":\"load\"}")
     let t2 = std.sys.Clock.now()
     let id = field(note,"id")
     if id.is_empty() { return 12 }
