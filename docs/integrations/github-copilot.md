@@ -2,19 +2,19 @@
 
 GitHub Copilot in VS Code can use Memro's long-term memory to keep context across coding sessions. With Memro connected, Copilot recalls architecture decisions, preferences and project rules without them being repeated every time.
 
-## Quick Setup
+## Quick setup
 
-Run the automated CLI connector from your project root:
+Run `npx memro-cli@latest connect` and select this tool. Choose local memory
+for one computer or Memro Cloud to work across machines. Restart the tool
+after setup.
 
-```bash
-npx memro-cli connect --project --client vscode
+For local memory in just this repository, run the following from its root.
+
+```sh
+npx memro-cli@latest connect --offline --project --client vscode
 ```
 
-This configures:
-1. `./.vscode/mcp.json` with the Memro MCP server.
-2. `./.github/instructions/memro.instructions.md` with guidelines directing Copilot to recall memory before starting a task and to store lasting decisions.
-
-Without `--project`, it writes VS Code's user-level `mcp.json` (on macOS, `~/Library/Application Support/Code/User/mcp.json`) and `~/.copilot/instructions/memro.instructions.md`, so Memro applies to every workspace.
+For an existing installation, follow the [update instructions](../quickstart.md#update-memro).
 
 ## Manual Configuration
 

@@ -1,6 +1,6 @@
 # Memro AI Agent Integrations
 
-Memro connects to leading agent development environments and MCP clients with zero friction. Each integration enables persistent, cross-session memory retrieval and automatic durable storage.
+Choose the tools that should use Memro. For installation and updates, see the [quickstart](../quickstart.md).
 
 ## Supported Integrations
 
@@ -15,11 +15,11 @@ Memro connects to leading agent development environments and MCP clients with ze
 The easiest way to connect all your installed AI developer tools is via the official Memro CLI:
 
 ```bash
-# Global configuration for all detected tools
-npx memro-cli connect
+# Choose tools and storage
+npx memro-cli@latest connect
 
 # Or project-scoped configuration in the current repository
-npx memro-cli connect --project
+npx memro-cli@latest connect --project
 ```
 
 ---

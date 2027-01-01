@@ -111,7 +111,7 @@ and the person approves while signed in. Claiming is designed in
 [ADR 0013](decisions/0013-agent-keys-claims-and-expiry.md) and is being
 built; until it ships, a person who wants a dashboard should sign in at
 [app.memro.co](https://app.memro.co) and connect their tools with
-`npx memro-cli connect`.
+`npx memro-cli@latest connect`.
 
 ADR 0013 also plans for unclaimed agents that make no changes for 180 days
 to be suspended, then deleted 30 days later, with warnings sent in the

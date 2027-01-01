@@ -103,7 +103,7 @@ ships (see the roadmap):
 ## Try Memro
 
 ```bash
-npx memro-cli connect     # connect Claude Code, Cursor, Codex and other tools
+npx memro-cli@latest connect     # connect Claude Code, Cursor, Codex and other tools
 ```
 
 Or run it yourself: see [Self-hosting](../self-hosting.md). Read
