@@ -191,10 +191,21 @@ priv fn context_rows(rows: Vec<Map<str,std.json.Value>>, policy: ContextPolicy) 
         if label != "public" && (policy.audience != "private" || (label != "private" && label != "fact")) { continue }
         let plain = true
         for key in row.keys_view() {
-            if key != "id" && key != "content" && key != "memory_type" && key != "project_id" &&
+            if key != "id" && key != "save_id" && key != "content" && key != "memory_type" && key != "project_id" &&
                 key != "saved_by" && key != "saved_via" && key != "session_id" && key != "created_at" { plain = false; break }
         }
-        if plain && (row.get("content") ?? .Null).as_str().is_some() { permitted.push(row.clone()) }
+        if !plain { continue }
+        // A local retry key is neither an audience label nor search content.
+        if row.contains("save_id") {
+            let key = field(row,"save_id")
+            let uuid = std.Uuid.parse(key) ?? continue
+            if uuid.text() != key { continue }
+        }
+        if (row.get("content") ?? .Null).as_str().is_some() {
+            let note = row.clone()
+            let _ = note.remove("save_id")
+            permitted.push(move note)
+        }
     }
     permitted
 }
@@ -220,16 +231,17 @@ priv fn context_search(mem: Memory, dir: str, args: Map<str,std.json.Value>, now
 test "disallowed data does not enter the context index" {
     let labels: Map<str,std.json.Value> = Map.new()
     let rows: Vec<Map<str,std.json.Value>> = []
-    for key in ["allowed","private","team_id","tenant_id","agent_id","sensitivity","other"] {
+    for key in ["allowed","private","team_id","tenant_id","agent_id","sensitivity","other","save_id"] {
         let row: Map<str,std.json.Value> = Map.new()
         row.insert("id",string(key))
         row.insert("project_id",string(if key == "other" { "other" } else { "shop" }))
         row.insert("content",string(if key == "allowed" { "visible" } else { "canary" }))
+        if key == "allowed" { row.insert("save_id",string("73c98db3-93c7-4d44-a52f-39f1223dc226")) }
         if key != "allowed" && key != "private" && key != "other" { row.insert(key.clone(),string("external")) }
         labels.insert(key.clone(),string(if key == "private" { "private" } else { "public" }))
         rows.push(move row)
     }
     let permitted = context_rows(rows,ContextPolicy { project:"shop",audience:"public",labels })
     let ix = index_notes(permitted)
-    assert permitted.len() == 1 && ix.heads.contains("visible") && !ix.heads.contains("canary")
+    assert permitted.len() == 1 && !permitted[0].contains("save_id") && ix.heads.contains("visible") && !ix.heads.contains("canary")
 }

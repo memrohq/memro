@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "../src/child.js";
 import { filteredRecall, planContext, selectContext, rankPermitted } from "../src/memory-context.js";
 
+const saveID = "73c98db3-93c7-4d44-a52f-39f1223dc226";
 const decision = (text, tag = "fact", project = "shop") => ({ text, tag, project });
 const cases = [
   ["switch tasks", "Build the Memro graph", [
@@ -135,14 +136,15 @@ test("installed full and lite MCP suppress unapproved notes, including direct cr
   fs.writeFileSync(path.join(profile,"credentials.json"),'{"mode":"local"}');
   server = await serve({ port:0, cloud:null });
   assert.notEqual(server.port,47817);
-  const save = async (content, project_id) => {
+  const save = async (content, project_id, save_id) => {
     const response = await fetch("http://127.0.0.1:"+server.port+"/memory", {
       method:"POST", headers:{ Authorization:"Bearer "+server.token,"Content-Type":"application/json" },
-      body:JSON.stringify({content,project_id}),
+      body:JSON.stringify({content,project_id,save_id}),
     });
     return (await response.json()).id;
   };
-  const visible = await save("Memro graph is violet","shop");
+  const visible = await save("Memro graph is violet","shop",saveID);
+  assert.equal(await save("Memro graph is violet","shop",saveID), visible);
   const guard = await save("Memro graph hidden rule","shop");
   const old = await save("Memro video is ready","shop");
   const other = await save("Memro graph from another project","elsewhere");
@@ -163,6 +165,8 @@ test("installed full and lite MCP suppress unapproved notes, including direct cr
   for (let i = 0; i < 25; i++) await save("Build the Memro graph private-canary-" + i, "shop");
   const file = path.join(profile,"context-policy.json");
   assert.deepEqual(await read(false,"shop"),{results:[]});
+  fs.writeFileSync(file,JSON.stringify({project:"shop",audience:"public",labels:{[saveID]:"public"}}));
+  assert.deepEqual(await read(false,"shop"),{results:[]}, "a retry key cannot approve a note");
   fs.writeFileSync(file,JSON.stringify({project:"shop",audience:"public",labels:{
     [visible]:"public",[guard]:"constraint",[old]:"public",[other]:"public",
   }}));
@@ -252,11 +256,14 @@ test("native MCP and coordinator enforce the policy with no Node on PATH", {
   };
   const query = "checkout price";
   const content = "Checkout price includes tax";
-  const a = invoke("remember",{ content }).id;
+  const a = invoke("remember",{ content,save_id:saveID }).id;
+  assert.equal(invoke("remember",{ content,save_id:saveID }).id, a);
   const b = invoke("remember",{ content:"Internal checkout price" }).id;
   for (let i = 0; i < 25; i++) invoke("remember",{ content:"Checkout price checkout price private-canary-" + i });
   const file = path.join(profile,"context-policy.json");
   assert.deepEqual(invoke("recall",{ query }), { results:[] });
+  fs.writeFileSync(file,JSON.stringify({ project:"shop",audience:"public",labels:{ [saveID]:"public" } }));
+  assert.deepEqual(invoke("recall",{ query }), { results:[] }, "a retry key cannot approve a note");
   fs.writeFileSync(file,JSON.stringify({ project:"shop",audience:"public",labels:{ [a]:"public",[b]:"private" } }));
   assert.deepEqual(invoke("recall",{ query }), { results:[{ id:a,content }] });
   assert.deepEqual(invoke("recall",{ query,token_budget:16 }), { results:[],budget_exceeded:true });
@@ -279,8 +286,9 @@ test("permission precedes content access, indexing and scoring", () => {
     a:"public",private:"private",shadow:"constraint",stale:"stale",other:"public",
     team:"public",sensitive:"public",agent:"public",tenant:"public",
   } };
-  const result = rankPermitted([...denied,allowed], { project_id:"shop",query:"checkout" }, policy, rows => {
-    assert.deepEqual(rows.map(row => row.id), ["a"]);
+  denied.push({ id:"a", project_id:"shop", save_id:"invalid", get content() { assert.fail("malformed receipt"); } });
+  const result = rankPermitted([...denied,{ ...allowed, save_id:saveID }], { project_id:"shop",query:"checkout" }, policy, rows => {
+    assert.deepEqual(rows, [allowed], "retry identifiers must stay out of the context index");
     return rows;
   });
   assert.deepEqual(result,[allowed]);
