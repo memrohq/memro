@@ -22,9 +22,9 @@ try {
   const selected = process.argv.slice(2);
   if (selected.length) run(selected, 8);
   else {
-    // Both suites exercise real deadlines. Keep the cold installed CLI and
-    // the three-second SessionEnd hook out of the parallel Git workload.
-    const isolated = ["test/agent-events.test.js", "test/hook-budget.test.js"];
+    // Exercise real deadlines outside the parallel Git workload, including
+    // the Windows cold launch through two PowerShell processes.
+    const isolated = ["test/agent-events.test.js", "test/hook-budget.test.js", "test/windows-hook-start.test.js"];
     const others = fs.readdirSync(path.join(cwd, "test"), { recursive: true })
       .filter(file => /\.[cm]?js$/.test(file)).map(file => "test/" + file.replaceAll("\\", "/"))
       .filter(file => !isolated.includes(file));

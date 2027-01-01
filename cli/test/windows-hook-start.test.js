@@ -113,6 +113,43 @@ test("cleanup waits for a coordinator that registers after teardown starts", {
   }
 });
 
+// Report only milestones. The hook log and local settings can contain
+// session details, paths and credentials. Either file may still be mid-write.
+function coldStartProgress(child, hooks, settings) {
+  let registered = false, events = [];
+  try { registered = Number.isInteger(JSON.parse(fs.readFileSync(settings, "utf8")).pid); } catch {}
+  try {
+    for (const line of fs.readFileSync(path.join(hooks, "log.jsonl"), "utf8").split("\n")) {
+      if (line.trim()) events.push(JSON.parse(line));
+    }
+  } catch {}
+  return {
+    registered,
+    launchFailed: events.some(e => e?.outcome === "coordinator-launch-failed"),
+    readinessTimeout: events.some(e => e?.outcome === "coordinator-readiness-timeout"),
+    hookDone: events.some(e => e?.event === "SessionStart" && e.outcome === "hook-done"),
+    shellExited: child.exitCode !== null || child.signalCode !== null,
+    stdoutEnded: child.stdout.readableEnded,
+    stderrEnded: child.stderr.readableEnded,
+  };
+}
+
+test("cold start diagnostics separate hook completion from pipe closure without printing private data", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro milestones "));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settings = path.join(dir, "local.json");
+  const child = { exitCode: 0, signalCode: null, stdout: { readableEnded: false }, stderr: { readableEnded: true } };
+  assert.equal(coldStartProgress(child, dir, settings).registered, false);
+  fs.writeFileSync(settings, JSON.stringify({ pid: 42, token: "private" }));
+  fs.writeFileSync(path.join(dir, "log.jsonl"), JSON.stringify({
+    event: "SessionStart", outcome: "hook-done", session: "private",
+  }) + "\n{");
+  assert.deepEqual(coldStartProgress(child, dir, settings), {
+    registered: true, launchFailed: false, readinessTimeout: false, hookDone: true,
+    shellExited: true, stdoutEnded: false, stderrEnded: true,
+  });
+});
+
 test("a Windows cold start closes the Codex hook pipes while the coordinator stays available", {
   skip: process.platform !== "win32" || !sqliteAvailable(),
 }, async (t) => {
@@ -133,6 +170,9 @@ test("a Windows cold start closes the Codex hook pipes while the coordinator sta
   child.stdin.end(JSON.stringify({ hook_event_name: "SessionStart", session_id: "cold-start", cwd: home, source: "startup" }));
   try {
     assert.equal((await closed)[0], 0);
+  } catch (err) {
+    t.diagnostic("Cold start progress " + JSON.stringify(coldStartProgress(child, hooks, settings)));
+    throw err;
   } finally {
     if (child.exitCode === null) child.kill();
   }
