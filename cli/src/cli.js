@@ -487,13 +487,13 @@ async function offlineCoordinator({ installed = false } = {}) {
   const reach = async () => {
     const { port, token } = readLocal();
     if (!port || !token) return null;
-    const nonce = randomUUID();
-    const res = await fetch(`http://127.0.0.1:${port}/health?nonce=${nonce}`, {
+    const nonce = installed ? randomUUID() : "";
+    const res = await fetch(`http://127.0.0.1:${port}/health` + (nonce ? "?nonce=" + nonce : ""), {
       redirect: "error", signal: AbortSignal.timeout(300),
     }).catch(() => null);
     if (!res?.ok) return null;
     const health = await res.json().catch(() => null);
-    if (health?.proof !== createHmac("sha256", token).update(nonce).digest("hex")) return null;
+    if (!health || (nonce && health.proof !== createHmac("sha256", token).update(nonce).digest("hex"))) return null;
     return { url: `http://127.0.0.1:${port}`, token, memoryMaxChars: health?.memory_max_chars,
       localEmbeddings: health?.local_embeddings };
   };
