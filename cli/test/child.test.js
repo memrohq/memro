@@ -123,3 +123,37 @@ test("a failed scan waits for the other Git child to close before removing its i
   assert.equal(fs.existsSync(index + ".lock"), false);
   assert.equal(fs.existsSync(path.dirname(index)), false, "a late writer cannot recreate the index");
 });
+
+test("resolution teardown waits for each detached symbol writer's close event", async t => {
+  const child = (await import("node:child_process")).default;
+  const { symbolStatus, drainSymbolScans } = await import("../src/symbol-status.js");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-symbol-close-"));
+  const before = process.env.MEMRO_HOME;
+  process.env.MEMRO_HOME = home;
+  t.after(() => {
+    if (before === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = before;
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 10 });
+  });
+  const writers = [];
+  t.mock.method(child.ChildProcess.prototype, "spawn", function () {
+    this.ref = () => { this.attached = true; };
+    this.unref = () => { this.attached = false; };
+    writers.push(this);
+    return 0;
+  });
+  for (const ch of ["a", "b"]) {
+    symbolStatus({ cwd: home, shared: true, mergeBase: "0".repeat(40), head: ch.repeat(40) });
+  }
+  assert.deepEqual(writers.map(w => w.attached), [false, false]);
+  let drained = false;
+  const done = drainSymbolScans().then(() => { drained = true; });
+  assert.deepEqual(writers.map(w => w.attached), [true, true]);
+  writers[0].emit("close", 0);
+  writers[1].emit("exit", 0);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(drained, false);
+  writers[1].emit("close", 0);
+  await done;
+  await drainSymbolScans();
+});
