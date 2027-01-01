@@ -5,11 +5,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -22,11 +24,13 @@ import (
 	"golang.org/x/term"
 )
 
-const usage = "gateway id | enable INTERFACE IP:PORT PROJECT --share-notes | pair IP:PORT PROJECT HOST_CERT | changes IP:PORT PROJECT AFTER | share IP:PORT PROJECT"
+const usage = "gateway id | renew | enable INTERFACE IP:PORT PROJECT --share-notes | pair IP:PORT PROJECT HOST_CERT | changes IP:PORT PROJECT AFTER | share IP:PORT PROJECT [--file PATH]"
 const fields = "All paired devices can read the full history of notes shared in this project, including deleted versions."
 
 func line(in *bufio.Scanner, prompt string) string {
-	fmt.Fprintln(os.Stderr, prompt)
+	if _, err := fmt.Fprintln(os.Stderr, prompt); err != nil {
+		return ""
+	}
 	if in.Scan() {
 		return strings.TrimSpace(in.Text())
 	}
@@ -121,12 +125,80 @@ type enrollment struct {
 	CanShare         bool
 }
 
+func renewIdentity(keys vault, in *bufio.Scanner) error {
+	value, err := keys.get("device")
+	if err != nil {
+		return err
+	}
+	if _, err = parseIdentity(value); err == nil {
+		return errors.New("gateway identity is still valid")
+	} else if !errors.Is(err, expiredIdentity) {
+		return err
+	}
+	if line(in, "Replace this device's expired key and certificate? Its fingerprint will change. You must pair again with every peer. Type renew to confirm.") != "renew" {
+		return denied
+	}
+	if _, err = installIdentity(keys, value); err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stderr, "Run gateway id and compare the new fingerprint. Restart any gateway host on this device, request a fresh invite and run gateway pair again for each pairing.")
+	return nil
+}
+
+func reviewChange(in *bufio.Scanner, out io.Writer, path, project, fingerprint string) (request, error) {
+	var q request
+	var data []byte
+	if path == "" {
+		if !in.Scan() {
+			return q, denied
+		}
+		data = in.Bytes()
+	} else {
+		info, err := os.Stat(path)
+		if err != nil {
+			return q, err
+		}
+		if !info.Mode().IsRegular() || info.Size() > maxRequestBytes {
+			return q, errors.New("use a regular JSON file of at most 64 KiB")
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return q, err
+		}
+		defer f.Close()
+		opened, err := f.Stat()
+		if err != nil || !os.SameFile(info, opened) {
+			return q, denied
+		}
+		// Check the actual bytes too, even if the file grew after Stat.
+		data, err = io.ReadAll(io.LimitReader(f, maxRequestBytes+1))
+		if err != nil || len(data) > maxRequestBytes {
+			return q, denied
+		}
+	}
+	if decode(bytes.NewReader(data), &q) != nil || q.Project != "" || q.Enrollment != "" || q.Code != "" || q.After != 0 || !validNote(q) {
+		return request{}, denied
+	}
+	preview, _ := json.Marshal(q)
+	_, err := fmt.Fprintf(out, "Review for %s on %s %s\nType share to send this change.\n", project, fingerprint, preview)
+	if err != nil || !in.Scan() || strings.TrimSpace(in.Text()) != "share" {
+		return request{}, denied
+	}
+	return q, nil
+}
+
 func command(ctx context.Context, args []string, keys vault, in *bufio.Scanner, tty bool) error {
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
 	op := args[0]
+	var file string
 	switch op {
+	case "renew":
+		if !tty || len(args) != 1 {
+			return denied
+		}
+		return renewIdentity(keys, in)
 	case "id":
 		if len(args) != 1 {
 			return denied
@@ -140,7 +212,12 @@ func command(ctx context.Context, args []string, keys vault, in *bufio.Scanner, 
 			return denied
 		}
 	case "share":
-		if !tty || len(args) != 3 {
+		if !tty {
+			return denied
+		}
+		if len(args) == 5 && args[3] == "--file" && args[4] != "" {
+			file = args[4]
+		} else if len(args) != 3 {
 			return denied
 		}
 	case "changes":
@@ -200,12 +277,9 @@ func command(ctx context.Context, args []string, keys vault, in *bufio.Scanner, 
 		return denied
 	}
 	if op == "share" {
-		if !in.Scan() || decode(strings.NewReader(in.Text()), &q) != nil || q.Project != "" || q.Enrollment != "" || q.Code != "" || q.After != 0 || (q.Action != "edit" && q.Action != "delete") {
-			return denied
-		}
-		preview, _ := json.Marshal(q)
-		if line(in, "Review for "+project+" on "+pin(host)+" "+string(preview)+"\nType share to send this change.") != "share" {
-			return denied
+		q, err = reviewChange(in, os.Stderr, file, project, pin(host))
+		if err != nil {
+			return err
 		}
 	} else {
 		cursor, err := strconv.ParseUint(args[3], 10, 64)
@@ -226,7 +300,8 @@ func command(ctx context.Context, args []string, keys vault, in *bufio.Scanner, 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if err := command(ctx, os.Args[1:], systemVault{}, bufio.NewScanner(os.Stdin), term.IsTerminal(int(os.Stdin.Fd()))); err != nil {
+	tty := term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stderr.Fd()))
+	if err := command(ctx, os.Args[1:], systemVault{}, bufio.NewScanner(os.Stdin), tty); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

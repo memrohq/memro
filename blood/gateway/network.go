@@ -51,6 +51,8 @@ func bind(iface, address string, present func(string, netip.Addr) bool, listen f
 	return listen("tcp", net.TCPAddrFromAddrPort(ap))
 }
 
+const maxRequestBytes = 64 << 10
+
 func decode(r io.Reader, v any) error {
 	d := json.NewDecoder(r)
 	d.DisallowUnknownFields()
@@ -67,7 +69,7 @@ func (a *authority) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var q request
-	if decode(http.MaxBytesReader(w, r.Body, 64<<10), &q) != nil {
+	if decode(http.MaxBytesReader(w, r.Body, maxRequestBytes), &q) != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
