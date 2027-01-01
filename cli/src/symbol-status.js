@@ -86,7 +86,7 @@ export function projectSymbols(changed, used) {
   };
 }
 
-const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", process.env.MEMRO_FAST_CONFLICTS === "1" ? "typed-status-v1" : "status-v10", base + "-" + head + ".json");
+const cacheFile = (base, head) => path.join(memroHome(), ".memro", "symbols", process.env.MEMRO_FAST_CONFLICTS === "1" ? "typed-status-v2" : "status-v11", base + "-" + head + ".json");
 const count = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
 function cached(file) {
   try {

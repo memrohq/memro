@@ -144,7 +144,7 @@ in milliseconds. It examines up to 100 changed files, skips binary and
 oversized source blobs (over 256 KiB) and caps each Git result at 4 MiB.
 An unavailable or timed-out scan returns an empty list. This is advisory
 and cannot establish that a merge is safe. Only symbol metadata is cached
-under `~/.memro/symbols/v1/`, keyed by merge base and head.
+in versioned directories under `~/.memro/symbols/`, keyed by merge base and head.
 
 ## Symbols used by committed changes
 
@@ -162,12 +162,15 @@ commit. For example, a new call to `login(user)` in `api/session.ts`
 can resolve through an existing import to `auth/login.ts`.
 
 JavaScript and TypeScript use relative module paths, including index
-files. Python uses relative and repository-root imports. Go uses the
+files. For named imports, the scanner inspects up to 32 modules for one
+explicit re-export. If the caller imports `signIn` from an index that says
+`export { login as signIn } from "./login"`, the use points to `login` in
+the underlying module. Python uses relative and repository-root imports. Go uses the
 nearest committed `go.mod` and indexes unique declarations in the
 referenced packages, up to 100 candidate Go files per scan. Resolution
 uses Git objects and does not load or execute repository code.
 
-This is a syntax-based estimate. Dynamic imports, re-export chains,
+This is a syntax-based estimate. Dynamic imports, wildcard exports, longer re-export chains,
 build tags, complex shadowing and inferred receiver types can be missed.
 An unresolved use omits `defined_in`. Name matches alone are advisory.
 The extractor does not publish these rows or enforce a merge decision.
