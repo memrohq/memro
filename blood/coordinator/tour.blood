@@ -33,6 +33,10 @@ priv fn practice_mcp(name: str, who: str, lease: str = "", receipt: str = "") ->
         args.insert("lease_id",string(lease))
         args.insert("handoff_id",string(receipt))
     }
+    practice_call(name,args)
+}
+
+priv fn practice_call(name: str, args: Map<str,std.json.Value>) -> std.json.Value needs { Practice } {
     let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":${std.json.encode(args)}}}\n"
     let value = std.json.Value.parse(Practice.invoke(true,request) ?? return .Null) ?? return .Null
     let result = value.get("result") ?? return .Null
@@ -62,18 +66,36 @@ priv fn practice_run(server: Endpoint, workspace: str, keyword: str, started: u6
     let initial = "// Cart\n"
     std.sys.write_text(file,initial)?
     if !add_rule(workspace,rule) { return 5 }
+    let decision = "The sample cart starts with 2 items."
+    let save: Map<str,std.json.Value> = Map.new()
+    save.insert("content",string(decision))
+    save.insert("project_id",string("shop"))
+    save.insert("holder_session",string(planner))
+    let saved = note_field(practice_call("remember",save),"id")
+    if saved.is_empty() { return 5 }
     let first = practice_mcp("claim_task",planner)
     let lease = note_field(first,"lease_id")
     if (first.get("granted") ?? .Null) != .Bool(true) || !practice_held(server,planner,lease) { return 5 }
-    std.sys.Stdio.write_out("1/4  Planner saved the rule and claimed cart.js. $rule\n")?
+    std.sys.Stdio.write_out("1/4  Planner saved a cart decision and claimed cart.js. $rule\n")?
 
+    let recall: Map<str,std.json.Value> = Map.new()
+    recall.insert("project_id",string("shop"))
+    recall.insert("query",string("sample cart items"))
+    recall.insert("limit",std.json.Value.from_u64(1))
+    let result = practice_call("recall",recall)
+    let hit = (result.get("results") ?? return 5).at(0) ?? return 5
+    let text = note_field(hit,"content")
+    if note_field(hit,"id") != saved || text != decision { return 5 }
+    std.sys.Stdio.write_out("Editor recalled from shop → $text\n")?
+    let quantity = std.text.split_once(text,"with ") ?? return 5
+    let total = (std.text.split_once(quantity.after," items.") ?? return 5).before.clone()
     let prefix = "{\"session_id\":\"22222222\",\"cwd\":${std.json.encode(workspace)},\"hook_event_name\":"
-    let prompt = Practice.invoke(false,"${prefix}\"UserPromptSubmit\",\"prompt\":\"Set the cart total to 2.\"}") ?? return 5
+    let prompt = Practice.invoke(false,"${prefix}\"UserPromptSubmit\",\"prompt\":\"Set the cart total to $total.\"}") ?? return 5
     let output = std.json.Value.parse(prompt) ?? return 5
     let context = note_field(output.get("hookSpecificOutput") ?? return 5,"additionalContext")
     if !context.contains(rule) { return 5 }
     let replacement = if context.contains("use `let` instead.") { "let" } else if context.contains("use `const` instead.") { "const" } else { return 5 }
-    let proposed = "$replacement total = 2;"
+    let proposed = "$replacement total = $total;"
     std.sys.Stdio.write_out("2/4  Editor applied the rule. Proposed edit → $proposed\n")?
     let updated = "$initial$proposed\n"
     let edit = "${prefix}\"PreToolUse\",\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"cart.js\",\"old_string\":${std.json.encode(initial)},\"new_string\":${std.json.encode(updated)}}}"

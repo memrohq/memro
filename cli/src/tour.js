@@ -95,14 +95,24 @@ export async function tour() {
     const holding = async (session, lease) => (await call("active")).claims.some(c =>
       c.resource === resource && c.session_id === session && c.lease_id === lease);
     addRules(cwd,[rule]);
+    const decision = "The sample cart starts with 2 items.";
+    const saved = mcp("remember",{ content:decision, project_id:"shop", holder_session:owner });
+    check(saved.id,"saving the cart decision");
     const first = mcp("claim_task",{holder_session:owner,resource,intent:"Review cart.js"});
     check(first.granted && first.lease_id && await holding(owner,first.lease_id),"planner claim");
-    console.log("1/4  Planner saved the rule and claimed cart.js. "+rule);
+    console.log("1/4  Planner saved a cart decision and claimed cart.js. "+rule);
 
-    const context = probe("UserPromptSubmit",{prompt:"Set the cart total to 2."})?.additionalContext || "";
+    // Each MCP invocation runs in a new process. Only use the exact practice
+    // decision we just saved. Other recalled prose cannot become an edit.
+    const recalled = mcp("recall",{query:"sample cart items", project_id:"shop",limit:1}).results?.[0];
+    check(recalled?.id === saved.id && recalled.content === decision,"recalling the cart decision");
+    console.log("Editor recalled from shop → "+recalled.content);
+    const total = recalled.content.match(/with (\d+) items\.$/)?.[1];
+    check(total,"reading the cart total");
+    const context = probe("UserPromptSubmit",{prompt:"Set the cart total to "+total+"."})?.additionalContext || "";
     const keyword = context.match(/Never use `var`, use `(const|let)` instead\./)?.[1];
     check(keyword && context.includes(rule),"rule delivery");
-    const proposed = keyword+" total = 2;";
+    const proposed = keyword+" total = "+total+";";
     console.log("2/4  Editor applied the rule. Proposed edit → "+proposed);
     const edit = {tool_name:"Edit",tool_input:{file_path:file,old_string:initial,new_string:initial+proposed+"\n"}};
     check(probe("PreToolUse",edit)?.permissionDecision === "deny" &&
