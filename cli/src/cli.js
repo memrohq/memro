@@ -15,7 +15,7 @@ import { orcaCli, runOrca, herdrAgent, listHerdr, sameHerdrProcess, shortSession
 
 import { autoUpdateHooks, checkHooks, installHookFiles, installLocalMCP, BOARD_COMMAND_TARGETS, installBoardCommand, removeBoardCommand, CLIENTS, HOOK_FILE, HOOK_TARGETS, KEY_ENV, allowMemoryTools, findClient, hasHooks, installHooks, onPath, removeHooks, removeMemoryTools, startProblem, withSession } from "./clients.js";
 import { readState, idleTurn, idleSession, currentStatus } from "./status.js";
-import { hasPendingMemories, pendingTransfer } from "./light-store.js";
+import { hasPendingMemories, needsMigration, openLightStore, pendingTransfer, requireSqlite, sqliteAvailable, sqliteMessage } from "./light-store.js";
 import { localFile, memoryFile, memoryMaxChars, memoryTooLong, readLocal } from "./local.js";
 import { board, installedMemrod, run } from "./run.js";
 import { RULES_HEADER, addRules, brokenRules, herdrOf, appOf, whereOf, pinProject, projectOf, readRules, repoOf, repoIdentity, rulesFile, rulesFor, untagged, workingKey } from "./hook.js";
@@ -65,9 +65,9 @@ Usage
   npx memro-cli tour         Save a rule and hand off a real edit in a private workspace
   npx memro-cli demo         Try memory and file coordination with temporary data
   npx memro-cli connect --offline
-                             No account and no network: agents on this machine see
-                             each other, are warned before editing the same file and
-                             can message each other; upgrade later with connect
+                             Requires Node 22.13+ with node:sqlite. No account needed.
+                             Agents on this machine see each other, get file conflict
+                             warnings and can exchange messages.
   npx memro-cli mcp          Serve offline memory and coordination over stdio
   npx memro-cli remember "<fact>"
                              Keep a fact for this project (on this machine when offline)
@@ -510,6 +510,8 @@ const restartOffline = "When agents are idle, run `memro local off`, then `memro
 
 /** The local coordinator for an offline machine, started if it isn't running. */
 async function offlineCoordinator({ installed = false, signal } = {}) {
+  // The installed observer also serves signed-in accounts on Node 18.
+  if (!installed || savedOffline()) requireSqlite();
   const reach = async () => {
     signal?.throwIfAborted();
     const { port, token } = readLocal();
@@ -931,24 +933,19 @@ function enableLocalCoordination() {
   fs.writeFileSync(localFile(), JSON.stringify({ ...settings, enabled: true }, null, 2) + "\n", { mode: 0o600 });
 }
 
-function writeAtomic(file, value) {
-  const tmp = file + "." + randomUUID() + ".tmp";
-  try {
-    const fd = fs.openSync(tmp, "wx", 0o600);
-    try { fs.writeFileSync(fd, JSON.stringify(value)); fs.fsyncSync(fd); }
-    finally { fs.closeSync(fd); }
-    fs.renameSync(tmp, file);
-  } finally { fs.rmSync(tmp, { force: true }); }
+// Finish a legacy writer's last save before migrating its snapshot. Fresh
+// profiles stay empty until the coordinator opens the database.
+async function prepareOffline() {
+  requireSqlite();
+  if (!needsMigration(memoryFile())) return;
+  const { stopCoordinator } = await import("./local-fast.js");
+  await stopCoordinator(readLocal());
+  openLightStore(memoryFile()).close();
 }
 
-/** Checkpoint each accepted batch in SQLite or the legacy JSON history.
- * The backup is written first so a failed checkpoint cannot discard data. */
+/** Transfer only SQLite rows. Each acknowledged batch has a durable checkpoint. */
 export async function importOffline(creds, { requestFn = request, file = memoryFile(), local = readLocal(), kill = process.kill, out = ui.line } = {}) {
-  const transfer = pendingTransfer(file);
-  // A legacy coordinator rewrites its entire cached JSON array. After connect
-  // has switched credentials, stop it and wait for its final save before
-  // reading that array. SQLite checkpoints instead use sequence numbers.
-  const stopFirst = !transfer && fs.existsSync(file) && Number.isSafeInteger(local.pid) && local.pid > 1;
+  const stopFirst = needsMigration(file) && Number.isSafeInteger(local.pid) && local.pid > 1;
   if (stopFirst) {
     if (local.pid === process.pid) throw Error("Cannot import while this process is writing offline memories.");
     try {
@@ -962,9 +959,8 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
       if (err.code !== "ESRCH") throw err;
     }
   }
-  const memories = transfer?.memories ?? (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : []);
-  if (!Array.isArray(memories)) throw Error("Invalid offline memory history.");
-  const backup = file.replace(/\.json$/, `.imported-${Date.now()}-${randomUUID()}.json`);
+  const transfer = pendingTransfer(file);
+  const memories = transfer?.memories ?? [];
   let moved = 0;
   try {
     for (let i = 0; i < memories.length; i += 500) {
@@ -978,17 +974,7 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
       if (!items.length) continue;
       const res = await requestFn(creds.api_url, "/memories/batch", { method: "POST", key: creds.api_key, json: { memories: items } });
       if (!res.ok) throw new Error(`Couldn't move offline memories to your account (${moved} of ${memories.length} moved): ${res.data?.message || res.data?.error || res.status}`);
-      if (transfer) transfer.acknowledge(i + 500);
-      else {
-        writeAtomic(backup, memories.slice(0, i + 500));
-        const pending = JSON.parse(fs.readFileSync(file, "utf8"));
-        const batch = memories.slice(i, i + 500);
-        if (JSON.stringify(pending.slice(0, batch.length)) !== JSON.stringify(batch)) {
-          throw Error("Offline history changed during upload. Check your backup before retrying.");
-        }
-        if (pending.length > batch.length) writeAtomic(file, pending.slice(batch.length));
-        else fs.unlinkSync(file);
-      }
+      transfer.acknowledge(i + 500);
       moved += items.length;
     }
   } finally { transfer?.close(); }
@@ -1098,6 +1084,7 @@ async function importProjectRules(opts, cwd, creds, warn) {
 async function connectOffline(opts, { targets, scope, cwd, summary }) {
   const existing = readCredentials(CREDENTIALS(), false);
   if (hasAccountKey(opts, existing)) return keepAccount(opts);
+  await prepareOffline();
   saveCredentials({ mode: "local" });
   enableLocalCoordination();
   const ok = installLocalTools(opts, { targets, scope, cwd, ...summary });
@@ -1195,6 +1182,7 @@ async function connect(opts) {
   const localServer = saved?.local_stack && !opts.apiExplicit && !process.env.MEMRO_API_KEY && !opts.key;
   // Stop before the wizard can discover providers or install a local model.
   if (opts.offline && !localServer && hasAccountKey(opts, saved)) return keepAccount(opts);
+  if (opts.offline && !localServer) requireSqlite();
   const hasAccount = Boolean(localServer || saved?.api_key || process.env.MEMRO_API_KEY || opts.key);
   const askWhere = ask && !opts.offline && !opts.apiExplicit && !hasAccount;
   const offerQuick = askWhere && !saved && !opts.scopeExplicit && opts.memory && opts.hooks
@@ -1233,14 +1221,15 @@ async function connect(opts) {
     askWhere && Object.assign(async (back) => {
       const where = await pickOne([
         ...(offerQuick ? [{ label: "Quick start on this computer", value: "quick",
-          hint: "All projects · memory, coordination and messages · keywords · no download" }] : []),
-        { label: "Only on this computer", hint: "No account. Choose local search or an API provider", summary: "This computer only", value: "local" },
+          hint: "All projects · memory, coordination and messages · keywords · no download · Node 22.13+" }] : []),
+        { label: "Only on this computer", hint: "No account. SQLite on Node 22.13+ or a local server", summary: "This computer only", value: "local" },
         { label: "Memro Cloud", hint: `Memory and agents across machines and teammates (${host(opts.api)})`, summary: "Memro Cloud", value: "cloud" },
       ], { title: "Where should Memro run?", back, defaultIndex: opts.offline === false || (opts.offline === undefined && offline()) ? (offerQuick ? 2 : 1) : 0 });
       if (where && where !== BACK) {
         answers.quick = where.value === "quick";
         opts.offline = where.value !== "cloud";
         if (answers.quick) {
+          requireSqlite();
           opts.scope = "user";
           opts.memory = opts.hooks = true;
           opts.hookMode = "both";
@@ -1455,15 +1444,14 @@ async function connect(opts) {
     }
   }
   enableLocalCoordination();
-  // Offline memories move only with memory on, from a later connect too: the
-  // file stays until it is moved, then it is renamed so nothing is sent twice.
+  // A Node 18 account can connect without opening or exporting local notes.
   const pendingMemories = hasPendingMemories(memoryFile());
-  if (creds?.api_key && opts.memory && (wasOffline || pendingMemories)) await importOffline(creds);
+  if (creds?.api_key && opts.memory && (wasOffline || pendingMemories) && sqliteAvailable()) await importOffline(creds);
   else if (creds?.api_key && (wasOffline || pendingMemories)) {
     // Coordination only: the coordinator restarts to sync with the account.
     const { pid } = readLocal();
     if (pid) { try { process.kill(pid, "SIGTERM"); } catch { /* already stopped */ } }
-    if (pendingMemories) ui.line("Offline memories stay on this machine. Run connect again with memory to move them.");
+    if (pendingMemories) ui.line("Offline memories stay on this machine. " + (!sqliteAvailable() ? sqliteMessage + " " : "") + "Run connect again with memory to move them.");
   }
   ui.gap();
   if (opts.hooks && opts.hookMode !== "messages") ui.line(ui.c.dim("Local-first coordination is on. Run npx memro-cli local off to opt out."));
@@ -2712,6 +2700,7 @@ async function local(opts) {
     if (action === "up" && interactive()) await agents(opts);
     if (action !== "status") return;
   }
+  if (action === "on" && !hasAccountKey(opts, readCredentials(CREDENTIALS(), false))) await prepareOffline();
   const settings = readLocal();
   if ((action === "on" || action === "off") && (opts.args.includes("--fast") || settings.engine === "blood")) {
     const fast = opts.args.includes("--fast");
@@ -2815,6 +2804,7 @@ async function quickstart(args) {
       (fs.existsSync(CREDENTIALS()) && saved?.mode !== "local")) {
     throw Error("Quickstart needs a local profile. Your current connection is unchanged. Run memro demo to try a temporary memory.");
   }
+  await prepareOffline();
   ui.intro("Memro", "Local setup · " + tool.name);
   const hooked = new Set();
   if (saved?.mode === "local" && server?.offline) {
@@ -2854,6 +2844,7 @@ export async function main(argv) {
       throw Error("Choose Light storage in memro connect first. For Docker use memro local status.");
     }
     if (rebuild) {
+      await prepareOffline();
       const { rebuildLight } = await import("./light-rebuild.js");
       const result = await rebuildLight(memoryFile(), (done, total) => {
         if (done === 0 || done % 100 === 0) ui.line("Rebuilding Light index · " + done + " of " + total);
@@ -2864,6 +2855,7 @@ export async function main(argv) {
     }
     const { configureLight, lightSearchStatus } = await import("./light-search.js");
     if (status) return ui.report(lightSearchStatus(memoryFile()));
+    requireSqlite();
     await configureLight(path.dirname(memoryFile()), { provider: "keywords" });
     return ui.line("Saved keywords-only search. Existing notes, models and vectors are unchanged.");
   }
@@ -2875,8 +2867,7 @@ export async function main(argv) {
     const { localModel } = await import("./light-model.js");
     const profile = localModel(name);
     if (!offline()) throw Error("Choose Light storage in memro connect first.");
-    const { sqliteAvailable } = await import("./light-store.js");
-    if (!sqliteAvailable()) throw Error("Update Node to enable node:sqlite first.");
+    requireSqlite();
     const detail = profile.model + " · " + (profile.bytes / 1e6).toFixed(1) + " MB from Hugging Face and jsDelivr";
     if (!opts.yes) {
       if (!interactive()) throw Error(detail + ". Pass --yes to download and use this model.");

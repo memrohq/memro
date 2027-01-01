@@ -107,7 +107,7 @@ test("shutdown cancels a queued update before ending subscribers", async () => {
   assert.equal(writes, 1);
 });
 
-test("the standalone coordinator refuses port zero without a SQLite writer lock", {
+test("the standalone offline coordinator requires SQLite", {
   skip: !process.allowedNodeEnvironmentFlags.has("--no-experimental-sqlite"),
 }, async t => {
   const { spawnSync } = await import("../src/child.js");
@@ -118,7 +118,7 @@ test("the standalone coordinator refuses port zero without a SQLite writer lock"
   });
   assert.ifError(child.error);
   assert.equal(child.status, 1);
-  assert.match(child.stderr, /MEMRO_LOCAL_PORT=0 requires node:sqlite/);
+  assert.match(child.stderr, /Update Node.*22\.13.*node:sqlite/);
 });
 
 test("two agent list launches wait for the installed writer-lock winner", { timeout: 20000 }, async t => {

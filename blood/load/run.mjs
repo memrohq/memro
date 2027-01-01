@@ -121,7 +121,9 @@ async function trial(engine, count) {
       persisted:rows.length,lost:lost.length,failed:failed.map(r=>r.code??r.signal),
       leases:state.leases.length,pending:state.handoffs.length,ms:ok.length ?
         Object.fromEntries(operations.map((name,i)=>[name,percentiles(ok.map(r=>r.ns[i]))])) : null}));
-    assert.equal(failed.length+lost.length+state.leases.length+state.handoffs.length,0);
+    assert.equal(acknowledged.length,count);
+    assert.equal(lost.length,0);
+    assert.equal(failed.length+state.leases.length+state.handoffs.length,0);
     assert.equal(new Set(rows.map(r=>r.id)).size,count);
     assert.equal(rows.length,count);
   } finally {

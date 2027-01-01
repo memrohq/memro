@@ -256,11 +256,14 @@ so overlapping changes can trigger a warning without blocking the edit.
 
 ### Search by meaning on one computer
 
-Run `memro connect`, choose local memory and select **Light**. With built-in
-`node:sqlite` enabled (Node 22.13+ or 24 LTS), the first search choice uses
-BGE small English, 8-bit. Press Enter to accept it or choose **Keywords only**
-to avoid model downloads. Older Node versions keep file-based keyword search.
-Use the same Node version for the coordinator and CLI after migration.
+Offline mode requires Node.js 22.13 or newer with built-in `node:sqlite`.
+Older runtimes ask you to update before setup. Account mode supports Node.js
+18 or newer. If you connect an account on an older runtime, your offline notes
+stay on disk. Update Node and run `memro connect` again to transfer them.
+
+Run `memro connect` and choose local memory. The recommended search option
+uses BGE small English, 8-bit. Choose **Keywords only** to avoid downloading
+a model. Both options use the same SQLite database.
 
 Light verifies each model, tokenizer and WebAssembly file against a pinned
 SHA-256 digest before use. The default download totals 45.5 MB from Hugging
@@ -292,9 +295,11 @@ Offline memories can contain up to 10,000 Unicode characters. Split longer
 entries before saving. If a save cannot be confirmed, check `memro recall`
 before retrying so you don't save a duplicate.
 
-On first use, Memro copies existing notes to `~/.memro/local-memory.sqlite`
-in one transaction. It keeps the old file as `local-memory.json.migrated`
-after commit. Back up the SQLite file with the coordinator stopped. Models
+On first use, Memro imports `local-memory.json` into `~/.memro/local-memory.sqlite`
+in a single transaction. It verifies the count before committing, then renames
+the original to `local-memory.json.migrated` (with a digest suffix if needed).
+If the history is unreadable, setup stops and keeps the source in place.
+Back up the SQLite file with the coordinator stopped. Models
 under `~/.memro/models` can be downloaded again by repeating setup.
 
 Ollama appears when a supported local embedding model is installed. Explicitly

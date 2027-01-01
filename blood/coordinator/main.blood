@@ -3,101 +3,111 @@
 
 namespace coordinator
 
-priv layer Local(move dir: str, move token: str, move machine: str, move initial: Memory, days: u64, pid: u64, bound: u64): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    let memory: std.sync.Shared<std.sync.Mutex<Memory>> = std.sync.Shared.new_mutex(move initial)
-    let inbox: std.sync.Shared<std.sync.Mutex<Inbox>> = std.sync.Shared.new_mutex(Inbox {})
-    let tickets: std.sync.Shared<std.sync.Mutex<BoardTickets>> = std.sync.Shared.new_mutex(BoardTickets {})
+priv struct StoreHost {
+    dir: str, token: str, machine: str, days: u64, pid: u64, bound: u64,
+    memory: std.sync.Shared<std.sync.Mutex<Memory>>,
+    inbox: std.sync.Shared<std.sync.Mutex<Inbox>>,
+    tickets: std.sync.Shared<std.sync.Mutex<BoardTickets>>,
+}
+
+priv layer Local(host: StoreHost): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/dashboard", 16)?
         b.add(.Post, "/dashboard/ticket", 17)?
-        b.add(.Post, "/dashboard/view", 18)?
+        b.add_with_plan(.Post, "/dashboard/view", 18, .Worker {})?
         b.add(.Get, "/health", 1)?
-        b.add(.Post, "/coordination/claim", 2)?
-        b.add(.Post, "/coordination/release", 3)?
-        b.add(.Post, "/coordination/handoff", 4)?
-        b.add(.Get, "/coordination/active", 5)?
-        b.add(.Post, "/coordination/check", 6)?
-        b.add(.Post, "/memory", 7)?
-        b.add(.Post, "/context", 30)?
-        b.add(.Get, "/search", 8)?
-        b.add(.Post, "/search", 11)?
-        b.add(.Post, "/coordination/intent", 13)?
+        b.add_with_plan(.Post, "/coordination/claim", 2, .Worker {})?
+        b.add_with_plan(.Post, "/coordination/release", 3, .Worker {})?
+        b.add_with_plan(.Post, "/coordination/handoff", 4, .Worker {})?
+        b.add_with_plan(.Get, "/coordination/active", 5, .Worker {})?
+        b.add_with_plan(.Post, "/coordination/check", 6, .Worker {})?
+        b.add_with_plan(.Post, "/memory", 7, .Worker {})?
+        b.add_with_plan(.Post, "/context", 30, .Worker {})?
+        b.add_with_plan(.Get, "/search", 8, .Worker {})?
+        b.add_with_plan(.Post, "/search", 11, .Worker {})?
+        b.add_with_plan(.Post, "/coordination/intent", 13, .Worker {})?
         b.add(.Get, "/coordination/status", 14)?
-        b.add(.Post, "/coordination/session", 15)?
-        b.add(.Post, "/coordination/events", 9)?
-        b.add(.Post, "/coordination/heartbeat", 10)?
-        b.add(.Post, "/coordination/migration", 12)?
+        b.add_with_plan(.Post, "/coordination/session", 15, .Worker {})?
+        b.add_with_plan(.Post, "/coordination/events", 9, .Worker {})?
+        b.add_with_plan(.Post, "/coordination/heartbeat", 10, .Worker {})?
+        b.add_with_plan(.Post, "/coordination/migration", 12, .Worker {})?
     }
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(r) { return r }
-        let id = req.route_id
-        if id == 16 || id == 17 || id == 18 {
-            let result = dashboard(req,id,bound,token,machine,dir,tickets,memory)
-            return result.with_header("Cache-Control","no-store")
-                .with_header("X-Content-Type-Options","nosniff")
-                .with_header("X-Frame-Options","DENY")
-                .with_header("Referrer-Policy","no-referrer")
-                .with_header("Cross-Origin-Resource-Policy","same-origin")
-                .with_header("Content-Security-Policy",dashboard_policy())
-        }
-        if id == 1 {
-            let args = query_params(req) ?? return error_reply(400, "bad query")
-            let nonce = field(args, "nonce")
-            let answer: Map<str, std.json.Value> = Map.new()
-            answer.insert("ok", .Bool(true))
-            answer.insert("engine", string("blood"))
-            answer.insert("offline_only", .Bool(true))
-            answer.insert("pid", std.json.Value.from_u64(pid))
-            answer.insert("search_mode", string("keyword"))
-            answer.insert("machine_id", string(machine))
-            answer.insert("save_ids", .Bool(true))
-            answer.insert("memory_max_chars", std.json.Value.from_u64(10000))
-            answer.insert("local_intents", .Bool(true))
-            answer.insert("distinct_search", .Bool(true))
-            answer.insert("query_vectors", .Bool(true))
-            answer.insert("local_embeddings", .Bool(false))
-            if !nonce.is_empty() {
-                let mac = std.crypto.hmac_sha256(token, nonce)
-                answer.insert("proof", string(std.enc.hex_str(mac)))
-            }
-            return http.Response.json(200, answer)
-        }
-        let header = req.header("authorization") ?? ""
-        if !std.crypto.ct_eq(header, "Bearer $token") { return error_reply(401, "unauthorized") }
-        if id == 14 {
-            // The local-only listener has never attempted a cloud sync.
-            let status: Map<str,std.json.Value> = Map.new()
-            status.insert("machine_id",string(machine))
-            status.insert("mode",string("batch"))
-            status.insert("last_peer_at",.Null)
-            status.insert("last_sync",std.json.Value.parse("{\"status\":null,\"reason\":\"no cloud sync attempted yet\"}") ?? .Null)
-            return http.Response.json(200,status)
-        }
-        let body = if id == 5 || id == 8 {
-            query_params(req) ?? return error_reply(400, "bad query")
-        } else {
-            std.json.decode_bytes<Map<str, std.json.Value>>(req.body_bytes()) ?? return error_reply(400, "bad JSON object")
-        }
-        if id == 8 && field(body,"explain") == "true" && !local_page(req,bound,false) {
-            return error_reply(403,"local requests only")
-        }
-        let now = (std.time.wall_ns() / 1000000).to_u64()
-        if id == 12 { return migration(dir,body,now) }
-        if id == 30 {
-            return std.sync.Shared.with_mutex(memory, { mut mem => context_search(mem,dir,body,now) })
-        }
-        if id == 7 || id == 8 || id == 11 {
-            return std.sync.Shared.with_mutex(memory, { mut mem => memory_request(mut mem, dir, id, body, now) })
-        }
-        if id == 13 {
-            return std.sync.Shared.with_mutex(inbox, { mut q => enqueue(mut q,body,now) })
-        }
-        if id == 5 {
-            let intents = std.sync.Shared.with_mutex(inbox, { mut q => live_intents(mut q,now) })
-            return coordinate(dir,id,body,now,days,intents)
-        }
-        coordinate(dir, id, body, now, days)
+        respond(host, req)
     }
+}
+
+priv fn respond(host: StoreHost, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if http.unmatched_response(req) is .Some(r) { return r }
+    let id = req.route_id
+    if id == 16 || id == 17 || id == 18 {
+        let result = dashboard(req,id,host.bound,host.token,host.machine,host.dir,host.tickets,host.memory)
+        return result.with_header("Cache-Control","no-store")
+            .with_header("X-Content-Type-Options","nosniff")
+            .with_header("X-Frame-Options","DENY")
+            .with_header("Referrer-Policy","no-referrer")
+            .with_header("Cross-Origin-Resource-Policy","same-origin")
+            .with_header("Content-Security-Policy",dashboard_policy())
+    }
+    if id == 1 {
+        let args = query_params(req) ?? return error_reply(400, "bad query")
+        let nonce = field(args, "nonce")
+        let answer: Map<str, std.json.Value> = Map.new()
+        answer.insert("ok", .Bool(true))
+        answer.insert("engine", string("blood"))
+        answer.insert("offline_only", .Bool(true))
+        answer.insert("pid", std.json.Value.from_u64(host.pid))
+        answer.insert("search_mode", string("keyword"))
+        answer.insert("machine_id", string(host.machine))
+        answer.insert("save_ids", .Bool(true))
+        answer.insert("memory_max_chars", std.json.Value.from_u64(10000))
+        answer.insert("local_intents", .Bool(true))
+        answer.insert("distinct_search", .Bool(true))
+        answer.insert("query_vectors", .Bool(true))
+        answer.insert("local_embeddings", .Bool(false))
+        if !nonce.is_empty() {
+            let mac = std.crypto.hmac_sha256(host.token, nonce)
+            answer.insert("proof", string(std.enc.hex_str(mac)))
+        }
+        return http.Response.json(200, answer)
+    }
+    let header = req.header("authorization") ?? ""
+    if !std.crypto.ct_eq(header, "Bearer ${host.token}") { return error_reply(401, "unauthorized") }
+    if id == 14 {
+        // The local-only listener has never attempted a cloud sync.
+        let status: Map<str,std.json.Value> = Map.new()
+        status.insert("machine_id",string(host.machine))
+        status.insert("mode",string("batch"))
+        status.insert("last_peer_at",.Null)
+        status.insert("last_sync",std.json.Value.parse("{\"status\":null,\"reason\":\"no cloud sync attempted yet\"}") ?? .Null)
+        return http.Response.json(200,status)
+    }
+    let body = if id == 5 || id == 8 {
+        query_params(req) ?? return error_reply(400, "bad query")
+    } else {
+        std.json.decode_bytes<Map<str, std.json.Value>>(req.body_bytes()) ?? return error_reply(400, "bad JSON object")
+    }
+    if id == 8 && field(body,"explain") == "true" && !local_page(req,host.bound,false) {
+        return error_reply(403,"local requests only")
+    }
+    let dir = host.dir.clone()
+    let days = host.days
+    let now = (std.time.wall_ns() / 1000000).to_u64()
+    if id == 12 { return migration(host.dir,body,now) }
+    if id == 30 {
+        return std.sync.Shared.with_mutex(host.memory, { mut mem => context_search(mem,host.dir,body,now) })
+    }
+    if id == 7 || id == 8 || id == 11 {
+        return std.sync.Shared.with_mutex(host.memory, { mut mem => memory_request(mut mem, dir, id, body, now) })
+    }
+    if id == 13 {
+        return std.sync.Shared.with_mutex(host.inbox, { mut q => enqueue(mut q,body,now) })
+    }
+    if id == 5 {
+        let intents = std.sync.Shared.with_mutex(host.inbox, { mut q => live_intents(mut q,now) })
+        return coordinate(host.dir,id,body,now,host.days,intents)
+    }
+    coordinate(dir, id, body, now, days)
 }
 
 // Dispatch only holds the two local services. Coordinator startup cannot

@@ -175,6 +175,7 @@ jobs:
           export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
           export MEMRO_LOAD_AGENT="$RUNNER_TEMP/load-agent$ext"
           (cd blood/load && blood pkg fetch && blood --frozen build --release -o "$MEMRO_LOAD_AGENT")
+          node --test --test-timeout=12000 blood/load/retry.test.mjs
           node blood/load/run.mjs
       - name: Check the small-device fixture on hosted Linux arm64
         if: matrix.os == 'ubuntu-24.04-arm'
@@ -255,7 +256,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
           export MEMRO_BLOOD_FAULT_BINARY="$RUNNER_TEMP/property-fault$ext"
-          node --test --test-timeout=60000 cli/test/local-durability.test.js cli/test/local-fast.test.js cli/test/local-budget.test.js
+          node --test --test-timeout=60000 cli/test/local-durability.test.js cli/test/local-fast.test.js cli/test/local-budget.test.js blood/interop/storage-queue.mjs
           node --test cli/test/blood-meaning.test.js cli/test/migrations.test.js
 
       # Only stage an explicit, unpinned candidate. The following commit pins

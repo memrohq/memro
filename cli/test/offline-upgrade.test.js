@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { pendingTransfer } from "../src/light-store.js";
 import { tempDir } from "../test-support/temp.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -31,7 +32,7 @@ test("upgrading an offline machine moves its memories once, keeping project and 
     document_date: "2026-12-25T10:00:00.000Z", metadata: { source: "offline" } });
   assert.equal(calls[0].opts.json.memories[1].project_id, "shop");
   assert.equal(fs.existsSync(file), false, "the local file is set aside so nothing is sent twice");
-  assert.equal(fs.readdirSync(dir).filter((f) => f.startsWith("local-memory.imported-")).length, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file + ".migrated", "utf8")), memories);
   assert.deepEqual(killed, [[4242, "SIGTERM"]], "the coordinator restarts to sync with the account");
   assert.match(lines[0], /Moved 501 offline memories/);
 });
@@ -48,12 +49,13 @@ test("a retry after a failed batch sends only what is left, and everything is ba
     return { ok: true, status: 201, data: {} };
   };
   await assert.rejects(importOffline(creds, { file, local: {}, out: () => {}, requestFn }), /500 of 1200 moved/);
-  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 700);
+  const pending = pendingTransfer(file);
+  try { assert.equal(pending.memories.length, 700); } finally { pending.close(); }
   assert.equal(await importOffline(creds, { file, local: {}, out: () => {}, requestFn }), 700);
   assert.equal(accepted.length, 1200);
   assert.equal(new Set(accepted).size, 1200, "nothing was sent twice");
   assert.equal(fs.existsSync(file), false);
-  const backed = fs.readdirSync(dir).flatMap((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
+  const backed = JSON.parse(fs.readFileSync(file + ".migrated", "utf8"));
   assert.equal(new Set(backed.map((m) => m.id)).size, 1200);
 });
 
@@ -81,7 +83,9 @@ test("a failed upload keeps the local file for another try", async () => {
   fs.writeFileSync(file, JSON.stringify([{ content: "deploys on Tuesdays" }]));
   await assert.rejects(importOffline(creds, { file, local: {}, out: () => {}, requestFn: async () => ({ ok: false, status: 500, data: { message: "down" } }) }),
     /Couldn't move offline memories.*0 of 1.*down/);
-  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.existsSync(file + ".migrated"), true);
+  const pending = pendingTransfer(file);
+  try { assert.equal(pending.memories[0].content, "deploys on Tuesdays"); } finally { pending.close(); }
 });
 
 test("with nothing remembered offline it only reports the switch", async () => {
