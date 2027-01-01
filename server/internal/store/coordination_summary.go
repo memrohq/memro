@@ -69,6 +69,23 @@ var summaryConflictOutcomes = []string{"deny", "waited", "warn", "claim-blocked"
 
 const summaryListLimit = 100
 
+// Summary and team throughput share the exact same notice sources and URL validation.
+const validPRNotices = `WITH notices AS (
+		SELECT session, agent_id, resource, intent, created_at AS at FROM coordination_intents
+		WHERE scope_key=$1 AND resource LIKE 'inbox/memro-pr/%' AND created_at BETWEEN $2 AND $3
+		UNION ALL
+		SELECT holder_session, holder_agent_id, resource, intent, created_at FROM coordination_leases
+		WHERE scope_key=$1 AND resource LIKE 'inbox/memro-pr/%' AND created_at BETWEEN $2 AND $3
+		UNION ALL
+		SELECT session, '' AS agent_id, resource, intent, since FROM coordination_presence
+		WHERE scope_key=$1 AND resource LIKE 'inbox/memro-pr/%' AND since BETWEEN $2 AND $3
+			AND updated_at > NOW() - $4::interval
+	), valid AS (
+		SELECT session, agent_id, intent, at, CASE WHEN intent LIKE 'updated %' THEN resource END AS revision
+		FROM notices
+		WHERE intent ~ '^(opened|updated|merged) https://github[.]com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*$'
+	)`
+
 func (s *Store) CoordinationSummary(ctx context.Context, scope string, since time.Time) (*CoordinationSummary, error) {
 	out := &CoordinationSummary{Since: since, Until: time.Now().UTC(), PRs: []SummaryPR{}, Agents: []SummaryAgent{}, Waiting: []SummaryAgent{},
 		Tasks: SummaryTasks{Counts: map[string]int{}, Problems: []SummaryTaskNote{}}, Conflicts: map[string]int{}, Spend: SummarySpend{ByAgent: []AgentSpend{}}}
@@ -77,21 +94,7 @@ func (s *Store) CoordinationSummary(ctx context.Context, scope string, since tim
 	// resource. Keep expired inbox notices for the requested period, legacy
 	// claims, and fresh local syncs. A mirrored notice is still one change.
 	// Filter before limiting so arbitrary inbox text cannot displace a PR.
-	rows, err := s.Pool.Query(ctx, `WITH notices AS (
-		SELECT session, resource, intent, created_at AS at FROM coordination_intents
-		WHERE scope_key=$1 AND resource LIKE 'inbox/memro-pr/%' AND created_at BETWEEN $2 AND $3
-		UNION ALL
-		SELECT holder_session, resource, intent, created_at FROM coordination_leases
-		WHERE scope_key=$1 AND resource LIKE 'inbox/memro-pr/%' AND created_at BETWEEN $2 AND $3
-		UNION ALL
-		SELECT session, resource, intent, since FROM coordination_presence
-		WHERE scope_key=$1 AND resource LIKE 'inbox/memro-pr/%' AND since BETWEEN $2 AND $3
-			AND updated_at > NOW() - $4::interval
-	), valid AS (
-		SELECT session, intent, at, CASE WHEN intent LIKE 'updated %' THEN resource END AS revision
-		FROM notices
-		WHERE intent ~ '^(opened|updated|merged) https://github[.]com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*$'
-	), changes AS (
+	rows, err := s.Pool.Query(ctx, validPRNotices+`, changes AS (
 		SELECT DISTINCT ON (intent, revision) session, intent, at, revision FROM valid
 		ORDER BY intent, revision, at, session
 	)

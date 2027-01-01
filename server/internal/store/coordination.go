@@ -785,7 +785,12 @@ func (s *Store) CheckCoordination(ctx context.Context, scopeKey, resource, agent
 			decision = "block_stale"
 		}
 		metrics.CoordinationChecks.WithLabelValues(decision).Inc()
-		s.RecordHealth(ctx, scopeKey, agentID, sessionID, decision)
+		// Retain only the project prefix for team metrics, never the checked filename.
+		prefix := ""
+		if project, _, ok := strings.Cut(resource, "/"); ok && strings.HasPrefix(scopeKey, "team:") {
+			prefix = project + "/"
+		}
+		s.recordHealth(ctx, scopeKey, agentID, sessionID, decision, prefix)
 		reason := fmt.Sprintf("Resource '%s' is currently claimed by session '%s'.", resource, holderSession)
 		if heldResource != resource {
 			reason = fmt.Sprintf("Resource '%s' overlaps '%s', currently claimed by session '%s'.", resource, heldResource, holderSession)

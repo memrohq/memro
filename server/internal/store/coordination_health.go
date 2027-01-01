@@ -27,10 +27,14 @@ type CoordinationReport struct {
 // RecordHealth records server decisions only. A failed diagnostic write
 // cannot invalidate a completed task or turn a denied edit into an allow.
 func (s *Store) RecordHealth(ctx context.Context, scope, agent, session, outcome string) {
+	s.recordHealth(ctx, scope, agent, session, outcome, "")
+}
+
+func (s *Store) recordHealth(ctx context.Context, scope, agent, session, outcome, resource string) {
 	ctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer cancel()
-	_, _ = s.Pool.Exec(ctx, `INSERT INTO coordination_events(scope_key,agent_id,session,outcome)
- VALUES($1,$2,$3,$4)`, scope, agent, sessionOrDefault(session), outcome)
+	_, _ = s.Pool.Exec(ctx, `INSERT INTO coordination_events(scope_key,agent_id,session,outcome,resource)
+ VALUES($1,$2,$3,$4,$5)`, scope, agent, sessionOrDefault(session), outcome, resource)
 }
 
 func (s *Store) CoordinationHealth(ctx context.Context, scope string, since time.Time) (CoordinationReport, error) {
