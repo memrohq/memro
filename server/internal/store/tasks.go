@@ -605,14 +605,51 @@ func (s *Store) GetTask(ctx context.Context, scope, id string) (*Task, error) {
 	if err := s.expireTaskLease(ctx, scope, id); err != nil {
 		return nil, err
 	}
-	t, attemptID, err := scanTask(s.Pool.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2`, scope, id))
+	return readTask(ctx, s.Pool, scope, id)
+}
+
+func readTask(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, scope, id string) (*Task, error) {
+	t, attemptID, err := scanTask(q.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2`, scope, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrTaskNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err = loadTaskAttempt(ctx, s.Pool, t, attemptID); err != nil {
+	if err = loadTaskAttempt(ctx, q, t, attemptID); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// TaskNotice formats an inbox message from the locked, updated task. It
+// must not perform I/O. A nil result means there is no agent recipient.
+type TaskNotice func(*Task) *Intent
+
+// Read before commit so the response, events and notices all refer to the
+// same attempt, even when another worker acts immediately after commit.
+func commitTaskWithNotices(ctx context.Context, tx pgx.Tx, scope, id string, notices []TaskNotice) (*Task, error) {
+	t, err := readTask(ctx, tx, scope, id)
+	if err != nil {
+		return nil, err
+	}
+	for _, build := range notices {
+		n := build(t)
+		if n == nil {
+			continue
+		}
+		// Each successful state change owns its message. No time-window
+		// deduplication: two successive correction rounds can have the same text.
+		if _, err = tx.Exec(ctx, `INSERT INTO coordination_intents
+			(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person)
+			VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW() + INTERVAL '2 hours', FALSE)`,
+			uuid.New(), scope, NormalizeResource(n.Resource), n.AgentID, sessionOrDefault(n.Session), n.Intent); err != nil {
+			return nil, fmt.Errorf("save task inbox notice: %w", err)
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return t, nil
@@ -1136,7 +1173,7 @@ func (s *Store) HeartbeatTaskAttempt(ctx context.Context, scope, id, attemptID s
 }
 func (t *Task) CurrentAttemptID() string { return t.CurrentAttempt }
 
-func (s *Store) TransitionTask(ctx context.Context, scope, id string, worker TaskWorkerIdentity, to, note string, result *TaskResult, attemptID string, actor TaskActor) (*Task, error) {
+func (s *Store) TransitionTask(ctx context.Context, scope, id string, worker TaskWorkerIdentity, to, note string, result *TaskResult, attemptID string, actor TaskActor, notices ...TaskNotice) (*Task, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -1313,13 +1350,10 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id string, worker Tas
 			return nil, err
 		}
 	}
-	if err = tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	return s.GetTask(ctx, scope, id)
+	return commitTaskWithNotices(ctx, tx, scope, id, notices)
 }
 
-func (s *Store) AskTaskQuestion(ctx context.Context, scope, id, attemptID, text, kind string, worker TaskWorkerIdentity) (*Task, error) {
+func (s *Store) AskTaskQuestion(ctx context.Context, scope, id, attemptID, text, kind string, worker TaskWorkerIdentity, notices ...TaskNotice) (*Task, error) {
 	if kind != "question" && kind != "approval" {
 		return nil, ErrTaskTransition
 	}
@@ -1334,6 +1368,9 @@ func (s *Store) AskTaskQuestion(ctx context.Context, scope, id, attemptID, text,
 		return nil, err
 	}
 	t, current, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM coordination_tasks WHERE scope_key=$1 AND id=$2 FOR UPDATE`, scope, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1354,10 +1391,7 @@ func (s *Store) AskTaskQuestion(ctx context.Context, scope, id, attemptID, text,
 	if err = s.appendTaskEvent(ctx, tx, id, scope, "question_asked", &attemptID, a, &from, &to, text); err != nil {
 		return nil, err
 	}
-	if err = tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	return s.GetTask(ctx, scope, id)
+	return commitTaskWithNotices(ctx, tx, scope, id, notices)
 }
 
 func (t *Task) pendingQuestion() bool {
@@ -1494,7 +1528,7 @@ func (s *Store) RecordTrustedVerification(ctx context.Context, scope, id, attemp
 // as an interactive agent's task whose PR merged or closed (#324). A task with
 // a dispatcher attempt in flight keeps the attempt lifecycle, so this only
 // moves tasks no worker holds. Finishing again in the same state is a no-op.
-func (s *Store) FinishTask(ctx context.Context, scope, id, to, prURL, commit, note string, actor TaskActor) (*Task, error) {
+func (s *Store) FinishTask(ctx context.Context, scope, id, to, prURL, commit, note string, actor TaskActor, notices ...TaskNotice) (*Task, error) {
 	if to != "completed" && to != "cancelled" {
 		return nil, fmt.Errorf("%w: finish to %s", ErrTaskTransition, to)
 	}
@@ -1568,10 +1602,7 @@ func (s *Store) FinishTask(ctx context.Context, scope, id, to, prURL, commit, no
 	} else if err = s.blockDependentsTx(ctx, tx, scope, id, "dependency cancelled"); err != nil {
 		return nil, err
 	}
-	if err = tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	return s.GetTask(ctx, scope, id)
+	return commitTaskWithNotices(ctx, tx, scope, id, notices)
 }
 
 func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, note string, actor TaskActor) (*Task, error) {

@@ -4,8 +4,10 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -27,6 +29,37 @@ func inbox(t *testing.T, e *env, key, session string) string {
 	return strings.Join(lines, "\n")
 }
 
+// Reject only this task's inbox writes in the disposable test database.
+// The task row and event must roll back too, so a retry can deliver once.
+func failTaskInbox(t *testing.T, e *env, id string) func() {
+	t.Helper()
+	events := func() int {
+		t.Helper()
+		var count int
+		if err := e.st.Pool.QueryRow(t.Context(), "SELECT COUNT(*) FROM coordination_task_events WHERE task_id=$1", id).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	before := events()
+	prefix := strings.ReplaceAll("Task "+id+" ", "'", "''")
+	if _, err := e.st.Pool.Exec(t.Context(), "ALTER TABLE coordination_intents ADD CONSTRAINT test_task_inbox_failure CHECK (NOT starts_with(intent, '"+prefix+"')) NOT VALID"); err != nil {
+		t.Fatal(err)
+	}
+	drop := sync.OnceFunc(func() {
+		if _, err := e.st.Pool.Exec(context.Background(), "ALTER TABLE coordination_intents DROP CONSTRAINT IF EXISTS test_task_inbox_failure"); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(drop)
+	return func() {
+		drop()
+		if after := events(); after != before {
+			t.Fatalf("task events after rollback: %d, want %d", after, before)
+		}
+	}
+}
+
 // #492: the agent that hands out a task hears when it is done, and can send
 // work back with changes; the worker hears the review. Approval stays a person's.
 func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
@@ -39,9 +72,16 @@ func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
 	e.must(201, status, b, "create task")
 	var done taskView
 	_ = json.Unmarshal(b, &done)
+	restore := failTaskInbox(t, e, done.ID)
+	status, b = taskCall(e, owner.key, worker, "POST", "/coordination/tasks/"+done.ID+"/finish", map[string]any{"state": "completed", "note": "must roll back"})
+	e.must(500, status, b, "finish must fail with its inbox write")
+	restore()
 	status, b = taskCall(e, owner.key, worker, "POST", "/coordination/tasks/"+done.ID+"/finish", map[string]any{"state": "completed", "pr_url": "https://github.com/memrohq/memro/pull/9", "note": "tests pass"})
 	e.must(200, status, b, "finish")
-	if got := inbox(t, e, owner.key, lead); !strings.Contains(got, done.ID) || !strings.Contains(got, "is done: https://github.com/memrohq/memro/pull/9. tests pass.") {
+	// Simulate losing the successful response and repeating finish with a different note.
+	status, b = taskCall(e, owner.key, worker, "POST", "/coordination/tasks/"+done.ID+"/finish", map[string]any{"state": "completed", "note": "retry"})
+	e.must(200, status, b, "idempotent finish")
+	if got := inbox(t, e, owner.key, lead); strings.Count(got, done.ID) != 1 || !strings.Contains(got, "is done: https://github.com/memrohq/memro/pull/9. tests pass.") {
 		t.Fatalf("creator inbox after finish = %q", got)
 	}
 	if got := inbox(t, e, owner.key, worker); got != "" {
@@ -60,8 +100,16 @@ func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
 	attempt := task.Attempt.AttemptID
 	status, b = taskCall(e, owner.key, worker, "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "running", "attempt_id": attempt})
 	e.must(200, status, b, "start")
+	restore = failTaskInbox(t, e, task.ID)
+	status, b = taskCall(e, owner.key, worker, "POST", "/coordination/tasks/"+task.ID+"/question", map[string]any{"attempt_id": attempt, "kind": "question", "text": "Which repo?"})
+	e.must(500, status, b, "question must fail with its inbox write")
+	restore()
 	verification := map[string]any{"commit": "abc123", "base": "base123", "is_descendant": true, "diff_files": []string{"a.go"}, "tests": map[string]any{"command": "go test ./...", "status": "passed", "exit_code": 0, "summary": "passed"}, "verified_by": "memrod@host-a", "at": "2026-12-22T04:22:00Z"}
 	result := map[string]any{"branch": "codex/rank", "commit": "abc123", "pr_url": nil, "tests": map[string]any{"command": "go test ./...", "status": "passed", "summary": "passed"}, "summary": "done", "verification": verification}
+	restore = failTaskInbox(t, e, task.ID)
+	status, b = taskCall(e, owner.key, worker, "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "review_required", "attempt_id": attempt, "result": result})
+	e.must(500, status, b, "submission must fail with its inbox write")
+	restore()
 	status, b = taskCall(e, owner.key, worker, "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "review_required", "attempt_id": attempt, "result": result})
 	e.must(200, status, b, "ready for review")
 	if got := inbox(t, e, owner.key, lead); !strings.Contains(got, task.ID+" (Rank recall) is ready for review") {
@@ -102,6 +150,11 @@ func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
 	e.must(403, status, b, "another agent cannot review")
 	status, b = review(lead, "approve")
 	e.must(403, status, b, "an agent cannot approve")
+	restore = failTaskInbox(t, e, task.ID)
+	status, b = review(lead, "changes")
+	e.must(500, status, b, "a lost correction cannot move work out of review")
+	restore()
+	recoverReviews(lead, lead, true)
 	status, b = review(lead, "changes")
 	e.must(200, status, b, "the creating agent sends it back")
 	recoverReviews(lead, lead, false)
@@ -127,6 +180,10 @@ func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
 	}
 	status, b = review(lead, "approve")
 	e.must(403, status, b, "creator still cannot approve correction")
+	restore = failTaskInbox(t, e, task.ID)
+	status, b = humanTaskCall(e, owner.session, team, "POST", path+"/review", map[string]any{"attempt_id": attempt, "decision": "approve", "note": "verified correction"})
+	e.must(500, status, b, "approval must fail with its inbox write")
+	restore()
 	status, b = humanTaskCall(e, owner.session, team, "POST", path+"/review", map[string]any{"attempt_id": attempt, "decision": "approve", "note": "verified correction"})
 	e.must(200, status, b, "person approves correction")
 	if got := inbox(t, e, owner.key, worker); !strings.Contains(got, task.ID+" (Rank recall) was approved: verified correction.") {
