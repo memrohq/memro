@@ -67,6 +67,42 @@ func exerciseBlockedPath(t *testing.T, local coordinator) {
 	if rows := want(t, peer, "active", "", "active").Claims; len(rows) != 0 {
 		t.Fatal("untracked replacement was shared")
 	}
+
+	// Model one second between computing the requested TTL and the local
+	// coordinator starting that TTL. The member has only 30 seconds left.
+	now := time.Now().UTC().Add(-time.Second)
+	end := now.Add(30 * time.Second)
+	g.mu.Lock()
+	g.now = func() time.Time { return now }
+	for _, m := range g.members {
+		if m.name == "ada" {
+			m.until = end
+		}
+	}
+	g.mu.Unlock()
+	expected := entry{"docs", "ada", end}
+	for _, op := range []string{"claim", "check"} {
+		result := "held"
+		if op == "claim" {
+			result = "granted"
+		}
+		if got := want(t, owner, op, "docs", result).Claims[0]; got != expected {
+			t.Errorf("%s reports %v, want member deadline %v", op, got.Until, end)
+		}
+	}
+	if rows := want(t, peer, "active", "", "active").Claims; len(rows) != 1 || rows[0] != expected {
+		t.Errorf("active disagrees with the member deadline: %v", rows)
+	}
+	check("docs", &expected)
+	// Session expiry ends visible membership. The coordinator can still
+	// block another grant until its own lease expires.
+	g.mu.Lock()
+	g.now = func() time.Time { return end }
+	g.mu.Unlock()
+	check("docs", nil)
+	if rows := want(t, peer, "active", "", "active").Claims; len(rows) != 0 {
+		t.Fatal("expired member still visible")
+	}
 }
 
 func TestPublicClaimRequiresCurrentTeamLease(t *testing.T) {
