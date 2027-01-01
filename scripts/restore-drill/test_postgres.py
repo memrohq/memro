@@ -15,6 +15,8 @@ class Drill(unittest.TestCase):
     def setUp(self):
         self.sql, self.files = postgres.migrations()
         self.snapshot = {"counts": [2, 2, 4, 5], "migrations": self.files,
+                         "indexes": [["public", "memory_embeddings", name, "definition"]
+                                     for name in postgres.REQUIRED_INDEXES],
                          "records": list(range(5)), "foreign_key": True,
                          "nearest": ["cart", "refund", "ledger", "other", "cart"]}
 
@@ -35,6 +37,12 @@ class Drill(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     postgres.run(value)
             mock.assert_not_called()
+
+    def test_missing_lookup_or_vector_index_fails_with_all_rows_intact(self):
+        for name in postgres.REQUIRED_INDEXES:
+            remaining = [row for row in self.snapshot["indexes"] if row[2] != name]
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                postgres.validate({**self.snapshot, "indexes": remaining}, self.files)
 
     def test_requires_restored_data_to_match_and_uses_no_cleanup_command(self):
         service = "a" * 64
@@ -57,7 +65,13 @@ class Drill(unittest.TestCase):
                     self.assertEqual(cmd[-1], postgres.RESTORED)
                     self.assertIn("--exit-on-error", cmd)
             if cmd[4] == "psql" and b"WITH probes" in input:
-                data = json.dumps(restored if cmd[-1] == postgres.RESTORED else self.snapshot).encode()
+                current = restored if cmd[-1] == postgres.RESTORED else self.snapshot
+                if b"DROP INDEX" in input:
+                    self.assertEqual(cmd[-1], postgres.SOURCE)
+                    self.assertTrue(input.endswith(b"ROLLBACK;"))
+                    current = {**current, "indexes": [row for row in current["indexes"]
+                               if f"DROP INDEX public.{row[2]};".encode() not in input]}
+                data = json.dumps(current).encode()
             return subprocess.CompletedProcess(cmd, 0, data)
 
         with patch("postgres.subprocess.run", side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
@@ -66,4 +80,8 @@ class Drill(unittest.TestCase):
             self.assertEqual(commands.count("pg_restore"), 2)
             restored["records"] = [0, 1, 2, 3, 99]
             with self.assertRaisesRegex(ValueError, "differ"):
+                postgres.run(service)
+            restored.update(self.snapshot)
+            restored["indexes"] = [[*row[:3], "altered"] for row in self.snapshot["indexes"]]
+            with self.assertRaisesRegex(ValueError, "index definitions differ"):
                 postgres.run(service)

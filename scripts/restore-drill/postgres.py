@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 SCHEMA = HERE.parents[1] / "server" / "migrations"
 SOURCE = "drill_source"
 RESTORED = "drill_restored"
+REQUIRED_INDEXES = ("idx_memory_embeddings_agent", "drill_embedding_hnsw")
 CREATE_HISTORY = """
 CREATE TABLE schema_migrations (
     version bigint PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now()
@@ -56,6 +57,11 @@ def validate(snapshot, files):
         raise ValueError("Missing memory tenant constraint")
     if len(snapshot["records"]) != 5:
         raise ValueError("Missing memory or vector contents")
+    names = {name for schema, table, name, _ in snapshot["indexes"] or []
+             if (schema, table) == ("public", "memory_embeddings")}
+    for name in REQUIRED_INDEXES:
+        if name not in names:
+            raise ValueError(f"Missing embedding index {name}")
 
 
 def run(container):
@@ -82,6 +88,19 @@ def run(container):
     sql(SOURCE, seed)
     before = json.loads(sql(SOURCE, check))
     validate(before, files)
+    # Prove that successful queries alone cannot hide a missing index.
+    # Each negative control is rolled back inside the fresh fixture database.
+    for name in REQUIRED_INDEXES:
+        altered = json.loads(sql(SOURCE, f"BEGIN; DROP INDEX public.{name};\n{check}\nROLLBACK;"))
+        try:
+            validate(altered, files)
+        except ValueError as error:
+            if str(error) != f"Missing embedding index {name}":
+                raise
+        else:
+            raise ValueError(f"Failed to detect removal of {name}")
+    if json.loads(sql(SOURCE, check)) != before:
+        raise ValueError("Fixture changed during negative controls")
     archive = execute("pg_dump", "-w", "-U", "memro", "-Fc", SOURCE)
     if not archive.startswith(b"PGDMP"):
         raise ValueError("Missing custom-format archive")
@@ -91,9 +110,12 @@ def run(container):
             "-d", RESTORED, payload=archive)
     after = json.loads(sql(RESTORED, check))
     validate(after, files)
+    if after["indexes"] != before["indexes"]:
+        raise ValueError("Restored index definitions differ from the source")
     if after != before:
         raise ValueError("Restored memories, metadata or vectors differ from the source")
     print(json.dumps({"migrations": len(files), "counts": after["counts"],
+                      "verified_indexes": len(after["indexes"]),
                       "verified_queries": len(after["nearest"]), "archive_bytes": len(archive),
                       "restore_and_verify_seconds": round(time.monotonic() - start, 3)}))
 

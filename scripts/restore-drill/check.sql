@@ -26,6 +26,10 @@ SELECT json_build_object(
     (SELECT count(*) FROM memories WHERE agent_id IN ('drill-a', 'drill-b')),
     (SELECT count(*) FROM memory_embeddings WHERE agent_id IN ('drill-a', 'drill-b'))),
   'nearest', (SELECT json_agg(hit ORDER BY n) FROM results),
+  'indexes', (SELECT json_agg(json_build_array(schemaname, tablename, indexname, indexdef)
+                              ORDER BY schemaname, tablename, indexname)
+              FROM pg_indexes
+              WHERE schemaname !~ '^pg_' AND schemaname <> 'information_schema'),
   'foreign_key', EXISTS (SELECT FROM pg_constraint WHERE conname = 'memories_agent_tenant_fk'
                          AND conrelid = 'memories'::regclass AND contype = 'f'),
   'records', (SELECT json_agg(json_build_array(m.id, m.agent_id, m.tenant_id, m.content,

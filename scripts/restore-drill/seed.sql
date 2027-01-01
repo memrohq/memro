@@ -30,4 +30,8 @@ FROM (VALUES
   ('cart',   'drill-v2', '[0,1,0]')
 ) AS v(note, model, embedding)
 JOIN memories m ON m.content = v.note AND m.agent_id IN ('drill-a', 'drill-b');
+-- The service normally builds model-specific indexes outside migrations.
+CREATE INDEX drill_embedding_hnsw ON memory_embeddings
+  USING hnsw ((embedding::vector(3)) vector_cosine_ops)
+  WHERE model = 'drill-v1' AND dims = 3;
 COMMIT;
