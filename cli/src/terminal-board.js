@@ -1,9 +1,10 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import os from "node:os";
 import { emitKeypressEvents } from "node:readline";
 import { runtimeEvents } from "./agent-events.js";
-import { renderAgents, terminalLabel as clean } from "./board.js";
+import { claimMachine, renderAgents, terminalLabel as clean } from "./board.js";
 
 const tabs = ["Agents", "Feed", "Chat"];
 const recipient = /^[\w.:@-]{1,200}$/;
@@ -33,6 +34,14 @@ export class LocalBoard {
   update(data, now = Date.now()) {
     const claims = data.claims.filter(c => visible(c, now));
     this.rows = this.agentRows(claims, undefined, now);
+    for (const c of claims) {
+      if (c.resource.startsWith("agents/")) continue;
+      const row = this.rows.get(c.session_id);
+      if (!row) continue;
+      const owner = c.agent && c.agent !== c.session_id ? clean(c.agent) + " · " : "";
+      (row.holds ??= []).push("    " + clean(c.resource) + " · " + owner +
+        (claimMachine(c) || os.hostname()) + " · expires " + (clean(c.expires_at) || "unknown"));
+    }
     this.files = claims.filter(c => !c.resource.startsWith("agents/") && c.lease_id);
     const next = new Map();
     const stamp = new Date(now).toISOString().slice(11, 19);
@@ -125,7 +134,9 @@ export class LocalBoard {
     if (this.tab === 0) {
       const rows = [...this.rows].sort(([, a], [, b]) => Number(waiting(b)) - Number(waiting(a)));
       for (const [session, row] of rows) {
-        const card = renderAgents(new Map([[session, row]]), now).split("\n\n")[0];
+        // Keep the release list keyed by the original lease, separate from display text.
+        const summary = row.holds ? { ...row, files: [], holdHost: row.holdHost || os.hostname() } : row;
+        const card = [renderAgents(new Map([[session, summary]]), now).split("\n\n")[0], ...(row.holds || [])].join("\n");
         if (matches(card)) lines.push(...((waiting(row) ? "! " : "") + card).split("\n"));
       }
     } else lines.push(...(this.tab === 1 ? this.feed : this.chat).filter(matches));

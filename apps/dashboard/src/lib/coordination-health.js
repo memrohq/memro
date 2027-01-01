@@ -28,3 +28,24 @@ export function healthCharts(series, dates) {
 export function timelineUrl(session) {
   return "/coordination/timeline?session=" + encodeURIComponent(session) + "&limit=100";
 }
+
+export function searchReason(hit) {
+  return [
+    hit.project_scope === "project" ? "Project" : hit.project_scope === "global" ? "Global" : "Scope unavailable",
+    Number.isFinite(hit.score) && "Score " + hit.score.toFixed(3),
+    Number.isFinite(hit.similarity) && "Similarity " + hit.similarity.toFixed(2),
+    hit.matched?.length && "Matched " + hit.matched.join(", "),
+  ].filter(Boolean).join(" · ");
+}
+
+// Synced presence can name a holder without conveying a lease expiry.
+export function fileOwners(claims, now = Date.now()) {
+  const live = claims.filter(c => !c.released_at && !(Date.parse(c.expires_at) <= now));
+  const machines = new Map(live.filter(c => c.resource.startsWith("agents/") && c.status?.machine)
+    .map(c => [c.session_id, c.status.machine]));
+  return live.filter(c => !/^(agents|plans|inbox)\//.test(c.resource)).map(c => ({
+    path: c.resource, agent: c.agent, session: c.session_id,
+    machine: c.machine || machines.get(c.session_id) || "unknown machine",
+    expiry: Number.isFinite(Date.parse(c.expires_at)) ? c.expires_at : null,
+  }));
+}

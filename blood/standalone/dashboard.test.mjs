@@ -148,7 +148,8 @@ test("project-bound views project safe fields, omit retired data and explain the
   const search="/search?project_id=shop&query="+encodeURIComponent(query);
   const regular=JSON.parse((await request(search,token)).text).results;
   const explained=JSON.parse((await request(search+"&explain=true",token)).text).results;
-  assert.deepEqual(explained.map(({matched,...r})=>r),regular);
+  assert.deepEqual(explained.map(({matched,score,...r})=>r),regular);
+  assert.ok(explained.every((r,i)=>Number.isFinite(r.score) && r.score===data.results[i].score));
   assert.deepEqual(explained.map(r=>r.matched),data.results.map(r=>r.matched));
   assert.deepEqual(fs.readFileSync(state),before);
   const board=run(["board","--why"]);
@@ -158,6 +159,7 @@ test("project-bound views project safe fields, omit retired data and explain the
   const why=run(["recall","--why","checkout"]);
   assert.match(why,/project · keyword · matched checkout · similarity 1/);
   assert.match(why,/global · keyword · matched checkout · similarity 1/);
+  assert.match(why,/similarity 1(?:\.0)? · score [0-9]/);
   assert.doesNotMatch(why,/elsewhere|retired/);
   const short=run(["recall","--why","--token-budget","16","checkout"]);
   assert.match(short,/2 omitted/);

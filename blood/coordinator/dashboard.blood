@@ -123,7 +123,7 @@ priv fn board_response(dir: str, machine: str, now: u64, hits: Vec<Map<str,std.j
     for hit in hits {
         let row: Map<str,std.json.Value> = Map.new()
         for k in ["id","content","project_id","saved_by","created_at"] { row.insert(k.clone(),string(field(hit,k))) }
-        for k in ["similarity","matched"] { row.insert(k.clone(),hit.get(k) ?? .Null) }
+        for k in ["similarity","matched","score"] { row.insert(k.clone(),hit.get(k) ?? .Null) }
         notes.push(move row)
     }
     let out: Map<str,std.json.Value> = Map.new()

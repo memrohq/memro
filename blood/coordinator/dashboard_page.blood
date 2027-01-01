@@ -4,7 +4,7 @@
 namespace coordinator
 
 // Generated from cli/src/dashboard.html by blood/standalone/embed-dashboard.mjs.
-priv fn dashboard_policy() -> str { "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; style-src 'sha256-5Y3rnOZDL7UmzdL6+dhBuTCX5+6OMXw1x+KR/nlh2h0='; script-src 'sha256-R8RTDk5wX9vCdBx1gQ2mdgYyJaf3gWZg778xfmqnHhM='" }
+priv fn dashboard_policy() -> str { "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'; img-src data:; style-src 'sha256-5Y3rnOZDL7UmzdL6+dhBuTCX5+6OMXw1x+KR/nlh2h0='; script-src 'sha256-qV/keFXXX7/7Dg/oQ5MQ90Ob1fsj4owz7vXp8mFUnMQ='" }
 
 priv fn dashboard_page() -> str {
     let lines: Vec<str> = [
@@ -87,7 +87,7 @@ priv fn dashboard_page() -> str {
         "      const scope = note.project_id ? \"Project\" : \"Global\";",
         "      const origin = [scope, note.saved_by, note.created_at?.slice(0,10)].filter(Boolean).join(\" · \");",
         "      const why = query ? [data.search_mode, note.matched.length ? \"Matched \" + note.matched.join(\", \") : \"No exact terms\",",
-        "        \"Similarity \" + Number(note.similarity).toFixed(2)].join(\" · \") : \"Recent memory\";",
+        "        \"Similarity \" + Number(note.similarity).toFixed(2), Number.isFinite(note.score) && \"Score \" + note.score.toFixed(3)].filter(Boolean).join(\" · \") : \"Recent memory\";",
         "      return item(line(note.content), line(origin, \"detail\"), line(why, \"detail\"));",
         "    }));",
         "    if (!data.results.length) get(\"results\").append(item(line(query ? \"No matching memories.\" : \"No memories yet.\", \"detail\")));",

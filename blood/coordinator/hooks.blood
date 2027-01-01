@@ -27,7 +27,9 @@ priv fn rule_context(base: str, event: str, input: std.json.Value) -> str needs 
         for i in 0..edits.len() { added.push("\n"); added.push(note_field(edits.at(i) ?? .Null,"new_string")) }
     }
     let out = ""
+    let line_no = 0u64
     for line in std.text.lines(text) {
+        line_no += 1
         if !line.starts_with("- ") || line.trim().len() < 3 { continue }
         let lower = std.text.ascii_lower_str(line)
         let warn = false
@@ -43,6 +45,7 @@ priv fn rule_context(base: str, event: str, input: std.json.Value) -> str needs 
         if event == "UserPromptSubmit" || event == "SessionStart" || warn {
             if out.is_empty() { out.push("Memro workspace rules from .memro/rules.md:\n") }
             out.push(line); out.push("\n")
+            if warn { out.push("Source: .memro/rules.md:$line_no\n") }
             if out.len() > 4000 { break }
         }
     }
@@ -129,8 +132,10 @@ priv fn native_hook(root: str, input: [u8], base: str, repo: str) -> u8 needs { 
     let who = hook_session(raw)
     let valid = !who.is_empty() && std.path.is_abs_in(std.path.host_flavor(),base) && note_field(row,"cwd") == base
     let shell = tool == "Bash" || tool == "PowerShell"
-    if !valid || (event == "PreToolUse" && !shell && !edit(root,input,base,repo)) {
-        std.sys.Stdio.write_out("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"Memro could not verify the workspace or file claim.\"}}\n")?
+    let blocked = ""
+    if !valid || (event == "PreToolUse" && !shell && !edit(root,input,base,repo,mut blocked)) {
+        let reason = if blocked.is_empty() { "Memro could not verify the workspace or file claim." } else { blocked }
+        std.sys.Stdio.write_out("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":${std.json.encode(reason)}}}\n")?
         return 0
     }
     let args = row.get("tool_input") ?? .Null

@@ -572,9 +572,10 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
         || (dates ? dates[b] - dates[a] : String(items[b].created_at).localeCompare(String(items[a].created_at))) || a - b;
       const count = hints && limit > 0 ? Math.max(20, limit) : limit;
       const hits = distinct ? distinctHits(items, scores, count, compare, touched) : bestHits(scores, count, compare, touched);
+      let bonus;
       if (hints && hits.length > 1) {
         const candidates = hits.slice(0, 20);
-        const bonus = new Map(candidates.map(i => [i, passageBonus(searchableContent(items[i].content), hints, passageTerms)]));
+        bonus = new Map(candidates.map(i => [i, passageBonus(searchableContent(items[i].content), hints, passageTerms)]));
         candidates.sort((a, b) => {
           if (datedExact?.has(a) !== datedExact?.has(b) || literal?.has(a) !== literal?.has(b) ||
               ((literal || semantic) && complete(a) !== complete(b))) return compare(a, b);
@@ -586,7 +587,8 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
         hits.splice(0, candidates.length, ...candidates);
       }
       return hits.slice(0, limit).map(i => ({ ...hit(i, matched[i] / wanted.length),
-        ...(explain && { matched: reasons.filter(([, forms]) => forms.some(t => docs[i].counts.has(t))).map(([q]) => q) }) }));
+        ...(explain && { score: semantic ? scores[i] + (bonus?.get(i) || 0) : scores[i] * (1 + (bonus?.get(i) || 0)),
+          matched: reasons.filter(([, forms]) => forms.some(t => docs[i].counts.has(t))).map(([q]) => q) }) }));
     },
   };
 }

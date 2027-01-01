@@ -18,6 +18,8 @@ test("native Claude hooks guard edits, warn about Git, and wake only an opted-in
   env.MEMRO_REPO="shop";
   const rule="Never use `obsolete`, use current instead";
   for(let n=0;n<2;n++) run(["rule","add",rule]);
+  const rules=path.join(base,".memro","rules.md");
+  fs.writeFileSync(rules,"# Header\n\n- "+rule+"\n");
   const who="claude-code:11111111";
   const hook=(event,other={})=>{
     const output=run(["--hook"],JSON.stringify({session_id:"11111111",cwd:base,hook_event_name:event,...other}));
@@ -27,7 +29,10 @@ test("native Claude hooks guard edits, warn about Git, and wake only an opted-in
   assert.equal(hook("UserPromptSubmit").hookSpecificOutput.additionalContext.split(rule).length,2);
   const edit={tool_name:"Edit",tool_input:{file_path:"one",new_string:"obsolete()"}};
   assert.ok(hook("PreToolUse",edit).hookSpecificOutput.additionalContext.includes(rule));
-  assert.equal(hook("PreToolUse",{...edit,session_id:"22222222"}).hookSpecificOutput.permissionDecision,"deny");
+  assert.match(hook("PreToolUse",edit).hookSpecificOutput.additionalContext,/rules\.md:3\b/);
+  const denial=hook("PreToolUse",{...edit,session_id:"22222222"}).hookSpecificOutput;
+  assert.equal(denial.permissionDecision,"deny");
+  assert.match(denial.permissionDecisionReason,/claude-code:11111111 holds shop\/one.*expires/);
   const shell=command=>hook("PreToolUse",{tool_name:"Bash",tool_input:{command}});
   await request("claim",{resource:"shop/two",session_id:"bob",repo_id:"shop"});
   assert.match(shell("git reset --hard").hookSpecificOutput.additionalContext,/another session/);

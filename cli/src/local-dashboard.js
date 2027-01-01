@@ -70,8 +70,8 @@ export function dashboard({ token, machine, memory, boardClaims, now = Date.now 
     if (status !== 200) return send(status, "Search unavailable");
     if (scope.until <= now() || !tickets.has(authorization)) return send(401, "Expired link");
     const results = found.results.filter(m => !m.project_id || m.project_id === scope.project)
-      .map(({ id, content, project_id, saved_by, created_at, similarity, matched = [] }) =>
-        ({ id, content, project_id, saved_by, created_at, similarity, matched }));
+      .map(({ id, content, project_id, saved_by, created_at, similarity, score, matched = [] }) =>
+        ({ id, content, project_id, saved_by, created_at, similarity, score, matched }));
     return send(200, { machine_id: machine, claims: boardClaims(), results, search_mode: found.search_mode || "keyword" });
   };
 }

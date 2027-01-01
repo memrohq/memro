@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { fixture } from "./fixture.mjs";
 
 test("piped standalone board shows one live snapshot without Node or inbox text", async t => {
-  const { run, start, request } = fixture(t);
+  const { run, start, request, cfg } = fixture(t);
   run(["--init"]);
   await start();
   const hold = await request("claim", { resource: "shop/checkout.ts", session_id: "bob" });
@@ -16,6 +16,8 @@ test("piped standalone board shows one live snapshot without Node or inbox text"
   const view = run(["board"]);
   assert.match(view, /bob.*working.*tax/);
   assert.match(view, /update totals/);
+  assert.ok(view.includes(cfg().machine_id));
+  assert.ok(view.includes("expires "+hold.expires_at));
   assert.match(view, /bob holds shop\/checkout\.ts/);
   assert.doesNotMatch(view, /private|\x1b/);
   await request("release", { lease_id: hold.lease_id, status: "abandoned" });

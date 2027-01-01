@@ -115,6 +115,7 @@ for (const [name,binary] of engines) test(name + " offline dashboard is scoped, 
   assert.equal(data.results.length,2);
   assert.deepEqual(data.results[0].matched, ["checkout"]);
   assert.equal(data.results[0].similarity,1);
+  assert.ok(data.results[0].score > 0);
   const recent = await request(view,ticket,{query:""});
   assert.equal(JSON.parse(recent.text).results.length,2);
   const outside = JSON.parse((await request(mint,token,{project_id:""})).text).ticket;
@@ -145,14 +146,15 @@ test("terminal explanations use actual matching terms and don't change ordinary 
   const regular = JSON.parse((await request("/search?query=checkout", token)).text).results;
   const explained = JSON.parse((await request("/search?query=checkout&explain=true", token)).text).results;
   assert.deepEqual(explained[0].matched, ["checkout"]);
-  assert.deepEqual(explained.map(({ matched, ...row }) => row), regular);
+  assert.ok(explained[0].score > 0);
+  assert.deepEqual(explained.map(({ matched, score, ...row }) => row), regular);
   const { promisify } = await import("node:util");
   const { fileURLToPath } = await import("node:url");
   const run = (...args) => promisify(execFile)(process.execPath, [
     fileURLToPath(new URL("../bin/memro.js", import.meta.url)), ...args,
   ], { cwd: process.env.MEMRO_HOME, env: { ...process.env, MEMRO_LOCAL_PORT: String(port), MEMRO_KEYCHAIN: "off" },
     timeout: 15000 });
-  assert.match(await run("recall", "--why", "checkout"), /matched checkout/);
+  assert.match(await run("recall", "--why", "checkout"), /matched checkout.*similarity.*score/);
   assert.match(await run("recall", "--why", "--token-budget", "16", "checkout"), /1 omitted/);
   assert.doesNotMatch(await run("recall", "checkout"), /matched checkout/);
   const link = await run("board", "--web");

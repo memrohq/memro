@@ -227,8 +227,13 @@ type ResultGraphInfo struct {
 }
 
 type SearchResult struct {
-	SavedBy  string `json:"saved_by,omitempty"`
-	Evidence string `json:"evidence,omitempty"`
+	// ProjectScoped is hydrated independently of personal/team visibility.
+	// Only explain requests include scope and literal term overlap on the wire.
+	ProjectScoped bool     `json:"-"`
+	ProjectScope  string   `json:"project_scope,omitempty"`
+	Matched       []string `json:"matched,omitempty"`
+	SavedBy       string   `json:"saved_by,omitempty"`
+	Evidence      string   `json:"evidence,omitempty"`
 	Validity
 	InactiveReason string  `json:"inactive_reason,omitempty"`
 	MemoryID       string  `json:"memory_id"`

@@ -65,8 +65,14 @@ priv fn recall_why(server: Endpoint, project: str, args: Vec<str>) -> u8 needs {
         let area = if field(hit,"project_id").is_empty() { "global" } else { "project" }
         let terms = std.json.decode<Vec<str>>((hit.get("matched") ?? return 1).encode()) ?? return 1
         let matched = label(std.text.join(terms,", "))
-        let score = (hit.get("similarity") ?? return 1).encode()
-        std.sys.Stdio.write_out("$content\n  ↳ $area · keyword · matched $matched · similarity $score\n")?
+        let similarity = (hit.get("similarity") ?? return 1).encode()
+        let score = (hit.get("score") ?? .Null).encode()
+        std.sys.Stdio.write_out("$content\n  ↳ $area · keyword · matched $matched · similarity $similarity · score $score\n")?
+        if hit.lookup("contradiction") is .Some(other) {
+            let source = label(note_field(other,"id"))
+            let relative = label(note_field(other,"relative"))
+            std.sys.Stdio.write_out("  ↳ Possible contradiction ($relative save) · memory $source\n")?
+        }
     }
     0
 }

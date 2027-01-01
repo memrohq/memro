@@ -200,6 +200,9 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		IndexPending     bool `json:"index_pending,omitempty"`
 		SupportsValidity bool `json:"supports_validity"`
 	}{*resp, pending, true}
+	if q.Get("explain") == "true" {
+		out.Results = engine.ExplainResults(query, resp.Results)
+	}
 	out.LatencyMS = time.Since(start).Milliseconds()
 	writeJSON(w, http.StatusOK, out)
 }

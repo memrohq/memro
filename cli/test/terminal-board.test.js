@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { agentRows } from "../src/cli.js";
 import { LocalBoard } from "../src/terminal-board.js";
 
-const file = { resource: "repo/cart", lease_id: "first", session_id: "bob" };
+const file = { machine: "laptop", expires_at: "2099-01-01T00:00:00Z", resource: "repo/cart", lease_id: "first", session_id: "bob" };
 const now = 100000;
 const make = () => new LocalBoard(agentRows, "alice");
 
@@ -14,8 +14,8 @@ test("local board snapshots, scoped chat, changes and narrow terminal", () => {
   const b = make();
   b.update({ claims: [file], intents: [{ id: "1", session_id: "bob", resource: "inbox/alice", intent: "hello" }] }, now);
   const screen = () => b.frame(90, 12, false, now).split("\r\n");
-  assert.deepEqual(screen().slice(0, -2), ["Memro  [Agents]  Feed  Chat", "Local", "Machine not reported",
-    "  bob · bob · no recent hook status", "    Holds  repo/cart"]);
+  assert.deepEqual(screen().slice(0, -2), ["Memro  [Agents]  Feed  Chat", "Local", "laptop",
+    "  bob · bob · no recent hook status", "    repo/cart · laptop · expires 2099-01-01T00:00:00Z"]);
   b.key("", "tab");
   assert.deepEqual(screen().slice(0, -2), ["Memro  Agents  [Feed]  Chat", "Local",
     "00:01:40  bob → alice", "00:01:40  bob holds repo/cart"]);

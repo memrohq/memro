@@ -395,6 +395,14 @@ func TestMemoryLifecycleAndSearch(t *testing.T) {
 	code, body = e.do(&b, "v2", "GET", "/search?agent_id="+a.id+"&query=billing", nil, nil)
 	e.must(403, code, body, "search another agent")
 
+	for _, explain := range []bool{true, false} {
+		code, body = e.do(&a, "v2", "GET", fmt.Sprintf("/search?query=billing&mode=keyword&explain=%t", explain), nil, nil)
+		e.must(200, code, body, "explain cached keyword results")
+		if strings.Contains(string(body), `"project_scope":"global"`) != explain || strings.Contains(string(body), `"matched":["billing"]`) != explain {
+			t.Fatalf("unexpected explanation with explain=%t: %s", explain, body)
+		}
+	}
+
 	// Cached results must be invalidated when a memory is added.
 	e.do(&a, "v2", "GET", "/search?query=kubernetes", nil, nil)
 	e.remember(a, "We migrated the cluster to kubernetes", "semantic")

@@ -1444,7 +1444,7 @@ export function brokenRules(rules, text) {
 function ruleWarnings(input, tool, session) {
   const lines = new Map();
   return brokenRules(readRules(input.cwd, lines), addedText(input)).map(({ rule, term }) => {
-    log({ tool, session, outcome: "rule-warn", term });
+    log({ tool, session, outcome: "rule-warn", term, resource: ".memro/rules.md:" + lines.get(rule) });
     return `Memro: this ${input.tool_name === "Bash" ? "command" : "edit"} uses \`${term}\`, which a rule the user set for this repo forbids:\n- ${rule}\nSource: .memro/rules.md:${lines.get(rule)}\n` +
       "Change it to follow the rule, unless the user asked for this in this session.";
   });
@@ -1540,7 +1540,9 @@ async function memoriesAbout(cfg, session, { resource, top, remote }) {
     const key = fingerprint(scope, "note", m.content);
     if (seen.includes(key)) continue;
     seen.push(key);
-    notes.push(`${String(m.event_date || m.created_at || "").slice(0, 10) || "undated"}: ${m.content}`);
+    const source = m.memory_id || m.id;
+    const citation = typeof source === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(source) ? ` (memory ${source})` : "";
+    notes.push(`${String(m.event_date || m.created_at || "").slice(0, 10) || "undated"}: ${m.content}${citation}`);
     if (notes.length === 3) break;
   }
   // A failed request must leave the next edit free to retry.

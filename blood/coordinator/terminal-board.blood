@@ -4,6 +4,7 @@
 namespace coordinator
 
 priv struct TerminalBoard {
+    machine: str = "",
     tab: u64 = 0, offset: u64 = 0, online: bool = false,
     mode: str = "", draft: str = "", filter: str = "", notice: str = "",
     names: Vec<str> = [], agents: Vec<str> = [], chat: Vec<str> = [], feed: Vec<str> = [],
@@ -66,7 +67,9 @@ priv fn observe(mut b: TerminalBoard, reply: std.json.Value, session: str, now: 
             next.insert("lease:$lease","$line  $detail  $warning  $pr")
         } else {
             let line = "$name holds $path"
-            others.push("$line  $age")
+            let until = note_field(row,"expires_at")
+            let expiry = if until.is_empty() { "unknown" } else { until }
+            others.push("$line  $age\n  ${b.machine}  ·  expires $expiry")
             if !lease.is_empty() { b.files.insert(path,lease.clone()); b.owners.insert(lease.clone(),name) }
             next.insert("lease:$lease",line)
         }
@@ -227,6 +230,9 @@ priv fn terminal_board() -> u8 needs { LocalClient, std.sys.Fs, std.sys.Env, std
     if !agent && session.is_empty() { session = "user" }
     let color = std.sys.Env.var("NO_COLOR") is .None
     let b = TerminalBoard {}
+    let info = LocalClient.exchange(server,"/coordination/status","")
+    b.machine = note_field(info,"machine_id")
+    if b.machine.is_empty() { b.machine = "local machine" }
     b.online = observe(mut b,LocalClient.exchange(server,"/coordination/active",""),session,std.time.wall_ns())
     if !b.online { return 1 }
     let host = terminal.Host.open_options(.{mouse:false,kitty:false,probes:false})
