@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import SetupPrompt from "../components/SetupPrompt";
 import { useEffect, useState } from "react";
 import { Panel, Icon, PageHeader, formatDate } from "../components/ui";
 import { api, connectFlags, mcpUrl } from "../lib/api";
@@ -170,7 +171,7 @@ export default function Connect({ apiBase, auth, code, onDone, onCopy, notify })
   const tools = TOOLS(url);
   const [tool, setTool] = useState(tools[0].id);
   const current = tools.find((t) => t.id === tool);
-  const command = `npx memro-cli connect${connectFlags()}`;
+  const command = `npx memro-cli@latest connect${connectFlags()}`;
 
   return (
     <div className="space-y-6 max-w-3xl">
@@ -178,10 +179,12 @@ export default function Connect({ apiBase, auth, code, onDone, onCopy, notify })
 
       {code && <Approve apiBase={apiBase} auth={auth} code={code} onDone={onDone} notify={notify} />}
 
+      {!code && <Panel title="Set up with your agent"><SetupPrompt /></Panel>}
+
       <Panel title="One command" bodyClass="p-5">
-        <p className="text-[13px] text-muted mb-3">Run this in a terminal. It signs you in through this page, then finds your tools and adds Memro to each one.</p>
+        <p className="text-[13px] text-muted mb-3">{connectFlags() ? "Run this command in your terminal to connect to this server." : "Run this in your terminal. Choose Memro Cloud, sign in through your browser and select your tools."}</p>
         <div className="flex items-center gap-2">
-          <code className="font-mono text-[13px] bg-panel border border-line rounded-md px-3 py-2 flex-1">{command}</code>
+          <code className="font-mono text-[13px] bg-panel border border-line rounded-md px-3 py-2 flex-1 min-w-0 break-words">{command}</code>
           <button className="btn-secondary h-9 px-2.5" onClick={() => onCopy(command, "Command")} aria-label="Copy command">
             <Icon name="content_copy" className="!text-[16px]" />
           </button>

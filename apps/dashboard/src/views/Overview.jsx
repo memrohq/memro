@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import SetupPrompt from "../components/SetupPrompt";
 import { useMemo, useState } from "react";
 import { Panel, Icon, PageHeader, Skeleton, Empty, MEMORY_TYPES, TYPE_INFO } from "../components/ui";
 import { MemoryList } from "./Memories";
@@ -184,12 +185,13 @@ export default function Overview({ email, stats, usage, memories, loaded, onOpen
       </PageHeader>
 
       {fresh && (
-        <Panel title="Get started" description="Three steps to give your AI tools a memory.">
-          <ol>
-            <Step icon="cable" title="Connect your coding tools" action={<button className="btn-primary h-8" onClick={onConnect}>Connect</button>}>
-              Run <code className="font-mono text-[12px] px-1.5 py-0.5 rounded-md bg-panel border border-line">npx memro-cli connect</code> or set up a tool by hand.
+        <Panel title="Save your first memory">
+          <SetupPrompt />
+          <ol className="mt-4 pt-4 border-t border-line">
+            <Step icon="cable" title="Set up manually" action={<button className="btn-secondary h-8" onClick={onConnect}>Connect</button>}>
+              Use the terminal command or follow the instructions for your tool.
             </Step>
-            <Step icon="edit_note" title="Add your first memory" action={<button className="btn-secondary h-8" onClick={onAdd}>Add</button>}>
+            <Step icon="edit_note" title="Write a memory yourself" action={<button className="btn-secondary h-8" onClick={onAdd}>Add</button>}>
               A preference, a project fact, or how your team works.
             </Step>
             <Step icon="description" title="Upload a document" action={<button className="btn-secondary h-8" onClick={onUpload}>Upload</button>}>

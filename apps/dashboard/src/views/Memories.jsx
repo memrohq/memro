@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import SetupPrompt from "../components/SetupPrompt";
 import { useMemo, useState } from "react";
 import { Panel, Icon, TypePill, Empty, PageHeader, Segmented, Drawer, Skeleton, timeAgo, formatDate, MEMORY_TYPES, TYPE_INFO } from "../components/ui";
 
@@ -225,7 +226,7 @@ export default function Memories({ memories, loaded, onAdd, onDelete, onUploadFi
           loading={!loaded}
           onDelete={onDelete}
           onCopy={onCopy}
-          empty={memories.length ? <Empty icon="filter_alt_off" title="Nothing matches">Try another type or clear the text filter.</Empty> : undefined}
+          empty={memories.length ? <Empty icon="filter_alt_off" title="Nothing matches">Try another type or clear the text filter.</Empty> : <div className="p-5"><SetupPrompt /></div>}
         />
       </Panel>
 
