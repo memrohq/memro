@@ -2,16 +2,16 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 // Use only isolated test profiles. No credentials or model providers.
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFileSync } from "../../cli/src/child.js";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
-import { setTimeout as wait } from "node:timers/promises";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import assert from "node:assert/strict";
 import { startBlood } from "../../cli/test-support/blood.js";
+import { waitForCoordinator } from "../../cli/test-support/coordinator.js";
 
 import { nodeAgent } from "./node-agent.mjs";
 
@@ -23,6 +23,18 @@ assert.ok(!process.env.LOAD_COUNT || ["10","30","100"].includes(process.env.LOAD
 if (filter!=="node") assert.ok(binary && path.isAbsolute(binary) && fs.statSync(binary).isFile(),"Specify a Blood coordinator");
 if (agent) assert.ok(path.isAbsolute(agent) && fs.statSync(agent).isFile());
 const driver = agent ? "blood-process" : "node-inline";
+const windows = process.platform === "win32";
+// Starting PowerShell on every tick would block the inline driver. Read the
+// OS high-water mark once outside the timer, while the child is still live.
+function peakWorkingSet(pid) {
+  assert.ok(Number.isSafeInteger(pid) && pid > 0);
+  const shell = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const bytes = Number(execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command",
+    "[System.Diagnostics.Process]::GetProcessById(" + pid + ").PeakWorkingSet64"],
+  { encoding: "utf8", timeout: 10000 }));
+  assert.ok(Number.isSafeInteger(bytes) && bytes > 0, "Missing Windows working set");
+  return Math.ceil(bytes / 1024);
+}
 const operations = ["claim", "save", "handoff", "take", "recall", "release"];
 function percentiles(values) {
   values.sort((a,b) => a-b);
@@ -56,12 +68,7 @@ async function trial(engine, count) {
       const {child} = launch(process.execPath,["--input-type=module","-e",
         'import {serve} from '+JSON.stringify(src)+';await serve({port:0,cloud:null,loadCloud:()=>null})']);
       stop = stops.at(-1);
-      for (let i=0; i<500; i++) {
-        config = JSON.parse(fs.readFileSync(file,"utf8"));
-        if (config.pid===child.pid) break;
-        assert.equal(child.exitCode,null);
-        await wait(20);
-      }
+      config = await waitForCoordinator(child, file);
       assert.equal(config.pid,child.pid);
     }
     const {pid,port,token} = config;
@@ -79,8 +86,10 @@ async function trial(engine, count) {
       assert.ok(rss>0);
       peakKiB = Math.max(peakKiB,rss);
     }
-    sample();
-    timer = setInterval(sample,50);
+    if (!windows) {
+      sample();
+      timer = setInterval(sample,50);
+    }
     const start = performance.now();
     const all = await Promise.all(clients.map(async (client,agent) => {
       if (!client) return nodeAgent({port,token,agent});
@@ -93,7 +102,8 @@ async function trial(engine, count) {
     }));
     const wallMs = Math.round(performance.now()-start);
     clearInterval(timer);
-    sample();
+    if (windows) peakKiB = peakWorkingSet(pid);
+    else sample();
     await stop();
     const db = new DatabaseSync(path.join(dir,"local-memory.sqlite"),{readOnly:true});
     let rows;
@@ -107,6 +117,7 @@ async function trial(engine, count) {
     const lost = acknowledged.filter(r=>!rows.some(n=>n.id===r.id && n.content==="sample"+r.agent+"end"));
     const ok = all.filter(r=>!failed.includes(r));
     console.log(JSON.stringify({engine,driver,count,wallMs,peakKiB,acknowledged:acknowledged.length,
+      memoryMethod: windows ? "lifetime-peak-working-set" : "sampled-rss",
       persisted:rows.length,lost:lost.length,failed:failed.map(r=>r.code??r.signal),
       leases:state.leases.length,pending:state.handoffs.length,ms:ok.length ?
         Object.fromEntries(operations.map((name,i)=>[name,percentiles(ok.map(r=>r.ns[i]))])) : null}));
