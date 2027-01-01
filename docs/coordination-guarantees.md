@@ -200,7 +200,7 @@ Older senders may omit the field. Compare known values with the expected
 build to identify machines needing a reinstall. The stamp describes the
 last installation and does not detect subsequent manual edits.
 
-When the CLI runs (except disconnect), it checks an existing installation
+Most CLI commands check an existing installation
 against the bundled runtime. Automatic updates and coordinator restarts require
 a strictly higher SemVer version. Build metadata and hook digests do not affect
 precedence, so switching between a checkout and a published CLI at the same
@@ -212,6 +212,12 @@ writes the stamp last. It downloads nothing and leaves client registration
 and settings alone.
 Set `MEMRO_AUTO_UPDATE=0` or put `"auto_update_hooks": false` in
 `~/.memro/local.json` to disable automatic updates.
+
+`memro --version` reads local metadata only. The coordinator build is the last
+one recorded at startup. `memro update --check` queries npm and caches its
+answer without installing anything. `memro update` verifies the global npm
+package after installation and runs the same guarded hook upgrade in a fresh
+process. Both npm operations require `--yes` in offline mode.
 
 The installed local coordinator checks the stamp once a second. It waits for
 open requests, sync batches and conflict scans to finish, saves outstanding
