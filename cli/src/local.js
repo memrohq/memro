@@ -621,7 +621,23 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const at = now();
     const message = { id: crypto.randomUUID(), resource, intent: text.slice(0, 2000), session_id: String(from).slice(0, 200),
       created_at: new Date(at).toISOString(), expires_at: new Date(at + Math.min(Math.max(Number(ttl) || 7200, 60), 86400) * 1000).toISOString() };
-    if (receipt_requested === true && resource.startsWith("inbox/")) message.receipt_requested = true;
+    if (receipt_requested === true) {
+      if (!resource.startsWith("inbox/") || resource === "inbox/") return [400, "Receipts require an inbox message"];
+      // A receipt for a truncated prefix could confirm the wrong message.
+      if (text.length > 2000 || String(from).length > 200) return [400, "Tracked message or sender too long"];
+      message.receipt_requested = true;
+      // Match the hosted ten-minute agent retry window. A person can answer
+      // two different prompts with the same words, so never merge their sends.
+      if (typeof from === "string" && from.trim() && from !== "user") {
+        const prior = localIntents.find(m => m.receipt_requested && m.session_id === from &&
+          m.resource === resource && m.intent === text && Date.parse(m.expires_at) > at &&
+          Date.parse(m.created_at) > at - 10 * 60 * 1000);
+        if (prior) {
+          if (prior.expires_at < message.expires_at) prior.expires_at = message.expires_at;
+          return [200, prior];
+        }
+      }
+    }
     localIntents = [...localIntents, message].slice(-500);
     return [200, message];
   }

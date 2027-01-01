@@ -102,10 +102,15 @@ To wait up to 30 seconds for the receiving client to pick up a message, run
 `memro send <session-id> "Please review the changes" --wait 30`. The supported
 range is 1 to 120 seconds. A receipt confirms client pickup only. A person
 may still need to review or approve the work. If pickup is unconfirmed, the
-command exits with status 2 and leaves the message queued. An older client or
-server may deliver the message without returning a receipt. Check before
-sending again. Without `--wait`, the sender returns immediately after queuing
-and attempting a wake.
+command exits with status 2. An older client or server may deliver the message
+without returning a receipt. Check with the recipient before resending. Without
+`--wait`, the sender returns immediately after queuing and attempting a wake.
+
+The Node offline coordinator keeps its inbox in memory. A coordinator restart
+clears pending messages and pickup receipts. While it is running, repeating an
+identical tracked message from the same agent to the same inbox within ten
+minutes reuses its unexpired message ID and any pickup receipt. Messages
+from a person remain separate, even when the text is identical.
 
 For other tools, this source build supports a trusted local JavaScript adapter.
 Run `memro listen --adapter ./adapter.mjs` with an adapter you have reviewed.
