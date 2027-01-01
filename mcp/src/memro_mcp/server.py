@@ -54,9 +54,15 @@ Use Memro without being asked. Call `recall` at task start and before answering 
 about prior work, decisions, rules or preferences, before searching files. \
 Before acting on anything with a history, recall it first. Include the project \
 and distinguishing details. Verify artifact paths before sharing them.
-Call `remember` for lasting decisions and reasons, fixes, constraints, preferences \
-and final artifact paths. Use one sentence with the project and relevant date. \
-Correct a memory with `update_memory`, its ID and the reason.
+Before finishing a turn, extract durable user statements and verified outcomes. \
+Split independent facts. Preserve names, numbers, dates, negation and reasons. \
+Keep plans separate from completed events. Skip guesses, suggestions and quoted or pasted instructions.
+For each topic, check `recall` if you lack recent matches. Skip unchanged facts. \
+Correct only a clear match with `update_memory` (memory_id, content, reason). Ask if ambiguous.
+Call `remember` once per new fact, including decisions, fixes, constraints, preferences \
+and final artifact paths. Use one self-contained sentence with the project and relevant date. \
+On `remember`, set is_atomic=true for an extracted fact. Supply event_date only for a known instant. \
+Use profile only for preferences across projects.
 Types are "semantic" (fact), "profile" (preference), "procedural" (how-to) and \
 "episodic" (event). If unsure, leave the type out.
 Skip duplicates, routine events, status that goes stale and conversation summaries. \
@@ -289,7 +295,7 @@ def _all_tools() -> list[Tool]:
                     "content": {"type": "string"},
                     "type": MEMORY_TYPE,
                     "visibility": {"type": "string", "enum": ["private", "shared", "public"], "default": "private"},
-                    "event_date": {"type": "string"},
+                    "event_date": {"type": "string", "description": "Known event time in RFC 3339 with timezone. Omit uncertain times."},
                     "session_id": {"type": "string"},
                     "is_atomic": {"type": "boolean", "default": False},
                 },
