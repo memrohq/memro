@@ -134,7 +134,7 @@ test("project-bound views project safe fields, omit retired data and explain the
   assert.equal(data.machine_id,cfg().machine_id);
   assert.equal(data.search_mode,"keyword");
   assert.equal(data.claims.length,1);
-  assert.deepEqual(Object.keys(data.claims[0]).sort(),["expires_at","resource","session_id"]);
+  assert.deepEqual(Object.keys(data.claims[0]).sort(),["expires_at","holder","resource","session_id"]);
   assert.deepEqual(data.results.map(r=>r.id).sort(),["global","local"]);
   for(const hit of data.results) {
     assert.deepEqual(hit.matched,["café","checkout"]);
