@@ -4,6 +4,24 @@ Rules your AI coding agents follow, and [Memro](https://memro.co) memory, with o
 
 > ★ If Memro helps your agents, [star it on GitHub](https://github.com/memrohq/memro). Stars are how developers like you find us, and how we find the people we build with.
 
+## Try your first memory
+
+Connect Codex or Claude Code on this computer with one command. If both
+are installed, pick one when prompted.
+
+```sh
+npx --yes memro-cli@latest quickstart
+```
+
+To skip the picker, append `codex` or `claude`. Quickstart configures that
+tool across projects. It saves a sample in a temporary workspace, recalls
+it in a fresh memory session and deletes the workspace. No account or model
+download is needed. Your own memories stay separate.
+
+Open or restart the tool and tell it a real project decision to remember.
+In Codex, approve Memro once in `/hooks` to enable coordination.
+Use `memro connect` for other tools, a shared account or project-only setup.
+
 ## Run locally without an account
 
 On first use, run `npx memro-cli connect`, choose **Quick start on this

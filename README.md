@@ -16,7 +16,15 @@
 
 **Memro is long-term memory and coordination for coding agents.** Run more than one coding agent and they work blind. They edit the same file, redo work another agent finished, and forget what was decided in the last session or in another tool. **Memro gives them one memory, one set of rules and one board**, so they work like a team, on one laptop or across a whole team in different cities.
 
-**Try it in one line.** With an account, for every machine and teammate:
+**Try a memory in Claude Code or Codex.** Run one command to connect a tool on this computer and see a sample recalled in a fresh memory session.
+
+```bash
+npx --yes memro-cli@latest quickstart
+```
+
+Append `claude` or `codex` to choose the tool directly. The sample is removed after the check. Open or restart your tool to start using Memro.
+
+**Connect an account** to share memory across machines and teammates.
 
 ```bash
 npx memro-cli connect
