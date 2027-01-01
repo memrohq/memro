@@ -16,6 +16,7 @@ REQUIRED = {
     "TestRevocationAndExpiryDropWorkingState",
     "TestOfflineCheckpointAndProjectIsolation",
     "TestBoardStorageFailureStopsNewOperations",
+    "TestBoardWriterCrashRecovery",
 }
 WAVES = {f"TestConcurrentTeams{engine}/{n}-devices": (engine, n)
          for engine in ENGINES for n in SIZES}

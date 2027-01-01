@@ -122,6 +122,31 @@ func readPlan(file string) (plan, error) {
 	return p, p.validate()
 }
 
+func acquireBoardLock(lock string) (func(), error) {
+	// Older hosts use a directory. It may belong to a live host, so never
+	// replace it. Keep a stable lock file across clean and unclean exits:
+	// unlinking it would let another process lock a different inode.
+	if info, err := os.Lstat(lock); err == nil {
+		if info.IsDir() {
+			return nil, fmt.Errorf("board lock: %s is a legacy lock directory; check for a running host before removing it", lock)
+		}
+		if !info.Mode().IsRegular() || info.Size() != 0 {
+			return nil, errors.New("board lock: expected an empty regular file")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("board lock: %w", err)
+	}
+	handle, err := lockBoardFile(lock)
+	if err != nil {
+		return nil, fmt.Errorf("board lock: cannot acquire exclusive access: %w", err)
+	}
+	if info, err := handle.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+		handle.Close()
+		return nil, errors.New("board lock: expected an empty regular file")
+	}
+	return func() { handle.Close() }, nil
+}
+
 // One trusted writer per plan file. Keep device keys, certificates, invitations
 // and live leases entirely out of the checkpoint.
 func openBoard(file, project string) (*workboard, func(), error) {
@@ -132,11 +157,10 @@ func openBoard(file, project string) (*workboard, func(), error) {
 	if p.Project != project {
 		return nil, nil, errors.New("wrong project for plan")
 	}
-	lock := file + ".lock"
-	if err := os.Mkdir(lock, 0700); err != nil {
-		return nil, nil, fmt.Errorf("board lock: %w", err)
+	closeBoard, err := acquireBoardLock(file + ".lock")
+	if err != nil {
+		return nil, nil, err
 	}
-	closeBoard := func() { os.Remove(lock) }
 	b := newBoard(p)
 	name := file + ".state"
 	b.persist = func(s boardState) error { return saveState(name, s) }

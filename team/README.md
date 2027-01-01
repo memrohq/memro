@@ -192,9 +192,17 @@ owners, reviews, suspensions and last 256 activity events beside the plan in
 After restart, pair again and reacquire claims. In-progress work returns to
 ready. The original grant may still block for up to 60 seconds. A corrupt
 checkpoint or changed plan stops loading. To use a revised plan, create a
-new file and review it separately. After a crash, remove the empty
-`login.json.lock` directory only after confirming no host is running.
-Use `quit` for normal shutdown.
+new file and review it separately. Use `quit` for normal shutdown.
+
+Keep the plan and checkpoint on the host's local disk. The host holds an
+exclusive operating-system lock on an empty `login.json.lock` file. Leave the
+file in place. Normal shutdown and process death both release the lock, so
+a replacement host can reopen the board without deleting anything.
+
+Older hosts created a **directory** at that path. If you see a legacy lock
+error, first confirm the old host has stopped. Only then remove the empty
+directory. To downgrade, stop all hosts before removing the empty lock file
+so the older host can create its directory. Never remove a live host's lock.
 
 ## Development checks
 
