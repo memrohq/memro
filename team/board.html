@@ -39,7 +39,7 @@ h3{font-size:16px;line-height:1.3;margin:8px 0}p{font-size:14px;margin:10px 0}b{
 <div class="grid">{{range .Lanes}}
 <div class="lane {{.Name}}"><h2>{{.Name}} <span>{{len .Cards}}</span></h2>
 {{range .Cards}}<article><small>{{.ID}} · v{{.Revision}}</small><h3>{{.Title}}</h3>
-<code>{{.Path}}</code><p>{{.Check}}</p>{{if .After}}<small>After{{range .After}} · {{.}}{{end}}</small>{{end}}
+<code>{{.Path}}</code><p>{{.Check}}</p>{{if .Blockers}}{{range .Blockers}}<small>{{.}}</small>{{end}}{{else if .After}}<small>After{{range .After}} · {{.}}{{end}}</small>{{end}}
 <b>@{{.Assignee}}</b>{{if .Due}}<small>{{.Due}}</small>{{end}}{{if .Evidence}}<code>{{.Evidence}}</code>{{end}}</article>
 {{else}}<small>No tickets</small>{{end}}</div>{{end}}</div>
 <p>Use the live terminal for assignments and claims. A snapshot gives no permission to edit.</p>

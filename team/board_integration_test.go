@@ -105,6 +105,9 @@ func exerciseTickets(t *testing.T, c coordinator) {
 	}
 	action(t, b, "submit form 2 test-1", "no live assignment")
 	action(t, a, "renew form v2", "granted")
+	if view := action(t, people["eve"], "board", "board").View; !strings.Contains(view, "Waiting on form (@ada, working), endpoint (@dan, blocked)") {
+		t.Fatal("missing live dependencies for the journey")
+	}
 	action(t, a, "submit form 2 bad", "expected pr-, test- or commit- reference")
 	action(t, a, "submit form 2 test-form", "updated")
 	if len(want(t, b, "active", "", "active").Claims) != 0 {
