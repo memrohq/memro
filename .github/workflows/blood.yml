@@ -165,6 +165,17 @@ jobs:
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           (cd blood/coordinator && blood --frozen build --release -o "$RUNNER_TEMP/memro-blood$ext")
+      - name: Compare Node and Blood with 10, 30 and 100 native clients
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
+          export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
+          export MEMRO_LOAD_AGENT="$RUNNER_TEMP/load-agent$ext"
+          (cd blood/load && blood pkg fetch && blood --frozen build --release -o "$MEMRO_LOAD_AGENT")
+          node blood/load/run.mjs
       - name: Check the small-device fixture on hosted Linux arm64
         if: matrix.os == 'ubuntu-24.04-arm'
         timeout-minutes: 3

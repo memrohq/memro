@@ -1,6 +1,6 @@
 # Offline coordinator load test
 
-With just Node 24 on macOS or Linux, run `node blood/load/run.mjs` with both binary variables unset. This uses concurrent clients in one Node process and the Node coordinator. The output labels the driver as `node-inline`. Only compare times with the same driver. The historical measurements below used a separate Blood process per agent (`blood-process`). The test controller and post-run SQLite audit still use Node.
+With Node 24 on Windows, macOS or Linux, run `node blood/load/run.mjs` with both binary variables unset. This uses concurrent clients in one Node process and the Node coordinator. The output labels the driver as `node-inline`. Only compare times with the same driver. The historical measurements below used a separate Blood process per agent (`blood-process`). The test controller and post-run SQLite audit still use Node.
 
 For the original comparison, from the repo root on macOS or Linux with Node 24 and Blood 0.0.28, use a scratch directory and absolute binary paths.
 
@@ -11,6 +11,10 @@ export MEMRO_LOAD_AGENT="$scratch/agent" MEMRO_BLOOD_TEST_BINARY="$scratch/coord
 (cd blood/coordinator && blood pkg fetch && blood --frozen build --release -o "$MEMRO_BLOOD_TEST_BINARY")
 node blood/load/run.mjs
 ```
+
+The Experimental Blood workflow runs the same native clients on Windows x64 and macOS arm64. To repeat it locally on Windows, use the same two build commands in their respective directories with absolute `.exe` output paths. Set `MEMRO_LOAD_AGENT` and `MEMRO_BLOOD_TEST_BINARY` to those paths in PowerShell and run `node blood/load/run.mjs` from the repository root.
+
+Check `memoryMethod` before comparing `peakKiB`. Windows reports the lifetime peak working set, including startup, queried once outside the timed burst. macOS and Linux sample RSS during the test. Compare memory numbers only within the same method.
 
 Optional filters are LOAD_ENGINE=node or blood and LOAD_COUNT=10, 30 or 100. Each group uses a new temporary home and an ephemeral loopback port. Agents wait at a barrier, then claim independent paths, save a note, hand off, take over in another session, recall the note and release with the receipt. The runner kills the coordinator after the replies and checks SQLite integrity, acknowledged IDs and contents, duplicates, live leases and unconsumed handoffs. Exit codes 11 through 16 identify the failed step in that order. No model, cloud account or AI tokens are needed.
 
