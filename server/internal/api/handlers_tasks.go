@@ -36,6 +36,22 @@ func safeTaskText(v string) string {
 	return taskTokenSecret.ReplaceAllString(v, "[REDACTED]")
 }
 
+func requestedTeamID(w http.ResponseWriter, r *http.Request) (*uuid.UUID, bool) {
+	raw := r.Header.Get("X-Team-Id")
+	if raw == "" {
+		raw = r.URL.Query().Get("team_id")
+	}
+	if raw == "" {
+		return nil, true
+	}
+	id, err := uuid.Parse(raw)
+	if err != nil {
+		httpError(w, 400, "Invalid team id")
+		return nil, false
+	}
+	return &id, true
+}
+
 // Human dashboard sessions select their team explicitly because they do not
 // authenticate through a team API key. The membership lookup keeps this scope
 // under the same permissions table as team agents.
@@ -54,19 +70,11 @@ func (s *Server) taskAgent(w http.ResponseWriter, r *http.Request, a Agent) (Age
 	if a.Team != nil || a.Via != "session" || a.UserID == nil {
 		return a, true
 	}
-	raw := r.Header.Get("X-Team-Id")
-	if raw == "" {
-		raw = r.URL.Query().Get("team_id")
+	id, ok := requestedTeamID(w, r)
+	if !ok || id == nil {
+		return a, ok
 	}
-	if raw == "" {
-		return a, true
-	}
-	id, err := uuid.Parse(raw)
-	if err != nil {
-		httpError(w, 400, "Invalid team id")
-		return a, false
-	}
-	role, team, err := s.store.TeamAccess(r.Context(), id, *a.UserID)
+	role, team, err := s.store.TeamAccess(r.Context(), *id, *a.UserID)
 	if err != nil {
 		taskInternalError(w, "Failed to resolve team membership", err)
 		return a, false

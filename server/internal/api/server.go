@@ -448,6 +448,9 @@ type Agent struct {
 	// AgentToken is set when a launcher's agent token authenticated the
 	// request (ADR 0055): the key is its launcher's, the session is fixed.
 	AgentToken *store.AgentToken
+	// Preserve the key's original binding even when membership has ended.
+	// The phone board must never substitute personal data for a team key.
+	teamKey bool
 	// Team is set when a team key's person is still a member (ADR 0045), with
 	// their role there; the key acts as personal otherwise.
 	Team     *domain.TeamScope
@@ -622,6 +625,7 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 			keyID, tenantID uuid.UUID
 			team            *domain.TeamScope
 			teamRole        string
+			teamKey         bool
 		}
 		hash := auth.HashToken(strings.TrimPrefix(h, "Bearer "))
 		if agentToken != nil {
@@ -631,14 +635,17 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 		var keyID, tenantID uuid.UUID
 		var team *domain.TeamScope
 		var teamRole string
+		var teamKey bool
 		if v, ok := s.auth.get("k:" + hash); ok {
 			o := v.(apiKeyOwner)
 			id, keyID, tenantID, team, teamRole = o.id, o.keyID, o.tenantID, o.team, o.teamRole
+			teamKey = o.teamKey
 		} else {
 			var teamID *uuid.UUID
 			if id, keyID, tenantID, teamID, err = s.store.AgentForAPIKey(ctx, hash); err != nil {
 				return Agent{}, nil, http.StatusInternalServerError, "Database error"
 			}
+			teamKey = teamID != nil
 			// Membership is checked whenever this entry is refilled (authCacheTTL),
 			// so a removed person's agents lose the team within that time.
 			if teamID != nil && id != nil && id.UserID != nil {
@@ -651,7 +658,7 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 				}
 			}
 			if keyID != uuid.Nil {
-				s.auth.put("k:"+hash, apiKeyOwner{id, keyID, tenantID, team, teamRole}, gen)
+				s.auth.put("k:"+hash, apiKeyOwner{id, keyID, tenantID, team, teamRole, teamKey}, gen)
 			}
 		}
 		if keyID == uuid.Nil {
@@ -679,7 +686,7 @@ func (s *Server) authenticate(r *http.Request) (Agent, []byte, int, string) {
 		}
 		a := Agent{ID: id.ID, UserID: id.UserID, TenantID: id.TenantID, Via: "api_key", KeyID: &keyID, EndUser: ext, AgentToken: agentToken}
 		if ext == "" { // an end user (ADR 0025) never joins a team
-			a.Team, a.TeamRole = team, teamRole
+			a.Team, a.TeamRole, a.teamKey = team, teamRole, teamKey
 		}
 		return a, raw, 0, ""
 	}

@@ -16,7 +16,10 @@ import (
 // and tools (#293): approvals, questions, predicted conflicts, failing tests.
 // Approvals carry what /coordination/commands needs to answer them (#268).
 func (s *Server) coordinationInbox(w http.ResponseWriter, r *http.Request) {
-	agent := agentFrom(r)
+	agent, ok := s.coordinationReader(w, r)
+	if !ok {
+		return
+	}
 	scopeKey, project, ok := s.coordinationProjectScope(w, r, agent, r.URL.Query().Get("repo_id"))
 	if !ok {
 		return
