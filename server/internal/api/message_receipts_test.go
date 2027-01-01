@@ -1,0 +1,78 @@
+// Copyright 2027 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package api_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/memrohq/memro/server/internal/store"
+)
+
+func TestMessageReceiptScopeAndRetries(t *testing.T) {
+	e := setup(t)
+	_, token := e.dashboardSession(fmt.Sprintf("pickup-%d@example.com", time.Now().UnixNano()))
+	_, other := e.dashboardSession(fmt.Sprintf("unrelated-%d@example.com", time.Now().UnixNano()))
+	const target = "codex:receiver"
+	const inbox = "inbox/" + target
+	send := func(tracked bool) uuid.UUID {
+		t.Helper()
+		code, body := taskCall(e, token, "codex:sender", "POST", "/coordination/intent", map[string]any{"resource": inbox, "intent": "hello", "receipt_requested": tracked})
+		e.must(200, code, body, "message")
+		var m store.Intent
+		if err := json.Unmarshal(body, &m); err != nil || m.ID == uuid.Nil || m.ReceiptRequested != tracked {
+			t.Fatalf("invalid response %s", body)
+		}
+		return m.ID
+	}
+	id, ordinary := send(true), send(false)
+	read := func() *time.Time {
+		t.Helper()
+		code, body := taskCall(e, token, "codex:sender", "GET", "/coordination/active?resource="+inbox, nil)
+		e.must(200, code, body, "inbox")
+		var active struct {
+			Intents []store.Intent `json:"intents"`
+		}
+		if err := json.Unmarshal(body, &active); err != nil || len(active.Intents) != 2 {
+			t.Fatalf("unexpected inbox %s", body)
+		}
+		var stamp *time.Time
+		for _, m := range active.Intents {
+			if m.ID == ordinary && (m.ReceivedAt != nil || m.ReceiptRequested) {
+				t.Fatal("unexpected tracking")
+			}
+			if m.ID == id {
+				if !m.ReceiptRequested {
+					t.Fatal("missing receipt request")
+				}
+				stamp = m.ReceivedAt
+			}
+		}
+		return stamp
+	}
+	post := func(key, session string, ids []uuid.UUID, want int) {
+		t.Helper()
+		code, body := taskCall(e, key, session, "POST", "/coordination/message-receipts", map[string]any{"ids": ids, "session_id": target})
+		e.must(want, code, body, "message receipt")
+	}
+	post(token, target, nil, 400)
+	post(token, target, make([]uuid.UUID, 51), 400)
+	post(other, target, []uuid.UUID{id}, 204)
+	post(token, "codex:elsewhere", []uuid.UUID{id}, 204)
+	if read() != nil {
+		t.Fatal("wrong account or session acknowledged a message")
+	}
+	post(token, target, []uuid.UUID{id, id, ordinary, uuid.New()}, 204)
+	first := read()
+	if first == nil {
+		t.Fatal("missing pickup")
+	}
+	post(token, target, []uuid.UUID{id}, 204)
+	if again := read(); again == nil || !again.Equal(*first) {
+		t.Fatal("retry changed pickup time")
+	}
+}

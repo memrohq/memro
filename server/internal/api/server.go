@@ -349,6 +349,7 @@ func (s *Server) Handler() http.Handler {
 	protected("POST /coordination/inbox/{id}/dismiss", s.coordinationInboxDismiss)
 	protected("POST /coordination/intent", s.coordinationIntent)
 	protected("POST /coordination/conflict-notice", s.coordinationConflictNotice)
+	protected("POST /coordination/message-receipts", s.coordinationMessageReceipts)
 	protected("POST /coordination/warning-receipts", s.coordinationWarningReceipts)
 	protected("POST /coordination/events", s.coordinationEventsPost)
 	protected("GET /coordination/events", s.coordinationEventsList)

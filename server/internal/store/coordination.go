@@ -69,8 +69,10 @@ type Intent struct {
 	// FromPerson: sent by a person signed in (a session), not with an agent's key.
 	FromPerson bool `json:"from_person"`
 	// Mode is "shared" or "advisory" for a resource hold (ADR 0047), "" otherwise.
-	Mode           string `json:"mode,omitempty"`
-	WarningPending bool   `json:"warning_pending,omitempty"`
+	Mode             string     `json:"mode,omitempty"`
+	WarningPending   bool       `json:"warning_pending,omitempty"`
+	ReceiptRequested bool       `json:"receipt_requested,omitempty"`
+	ReceivedAt       *time.Time `json:"received_at,omitempty"`
 }
 
 type ClaimResult struct {
@@ -891,12 +893,12 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 
 	var intentRows pgx.Rows
 	if resourcePrefix != "" {
-		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, COALESCE(mode, ''), repo_id, warning_pending
+		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, COALESCE(mode, ''), repo_id, warning_pending, receipt_requested, received_at
 			FROM coordination_intents 
 			WHERE scope_key = $1 AND expires_at > NOW() AND (resource = $2 OR resource LIKE $2 || '/%')
 			ORDER BY created_at DESC`, scopeKey, resourcePrefix)
 	} else {
-		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, COALESCE(mode, ''), repo_id, warning_pending
+		intentRows, err = s.Pool.Query(ctx, `SELECT id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, COALESCE(mode, ''), repo_id, warning_pending, receipt_requested, received_at
 			FROM coordination_intents 
 			WHERE scope_key = $1 AND expires_at > NOW()
 			ORDER BY created_at DESC`, scopeKey)
@@ -909,7 +911,7 @@ func (s *Store) ActiveCoordination(ctx context.Context, scopeKey, resourcePrefix
 	intents := []Intent{}
 	for intentRows.Next() {
 		var it Intent
-		if err := intentRows.Scan(&it.ID, &it.ScopeKey, &it.Resource, &it.AgentID, &it.Session, &it.Intent, &it.CreatedAt, &it.ExpiresAt, &it.FromPerson, &it.Mode, &it.RepoID, &it.WarningPending); err != nil {
+		if err := intentRows.Scan(&it.ID, &it.ScopeKey, &it.Resource, &it.AgentID, &it.Session, &it.Intent, &it.CreatedAt, &it.ExpiresAt, &it.FromPerson, &it.Mode, &it.RepoID, &it.WarningPending, &it.ReceiptRequested, &it.ReceivedAt); err != nil {
 			return nil, nil, err
 		}
 		intents = append(intents, it)
@@ -944,6 +946,26 @@ func (s *Store) RecentAgentLeases(ctx context.Context, scopeKey string) ([]Lease
 
 // LogIntent records a soft, non-blocking intent.
 func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, fromPerson bool, repoIDs ...string) (*Intent, error) {
+	return s.logIntent(ctx, scopeKey, resource, agentID, sessionID, intent, ttl, fromPerson, false, repoIDs...)
+}
+
+// ReceiveMessages records the first client pickup. Session labels on shared
+// keys are advisory. Never use this receipt as proof of identity or consent.
+func (s *Store) ReceiveMessages(ctx context.Context, scope, session string, ids []uuid.UUID) error {
+	_, err := s.Pool.Exec(ctx, `UPDATE coordination_intents SET received_at=NOW()
+        WHERE scope_key=$1 AND resource=$2 AND id=ANY($3::uuid[])
+        AND receipt_requested AND received_at IS NULL AND expires_at > NOW()`, scope, "inbox/"+session, ids)
+	return err
+}
+
+func (s *Store) LogTrackedMessage(ctx context.Context, scope, resource, agentID, session, text string, ttl time.Duration, person bool) (*Intent, error) {
+	if !strings.HasPrefix(resource, "inbox/") || resource == "inbox/" {
+		return nil, fmt.Errorf("expected inbox resource")
+	}
+	return s.logIntent(ctx, scope, resource, agentID, session, text, ttl, person, true)
+}
+
+func (s *Store) logIntent(ctx context.Context, scopeKey, resource, agentID, sessionID, intent string, ttl time.Duration, fromPerson, tracked bool, repoIDs ...string) (*Intent, error) {
 	repoID := ""
 	if len(repoIDs) > 0 {
 		repoID = NormalizeRepoID(repoIDs[0])
@@ -963,10 +985,10 @@ func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sess
 		err := s.Pool.QueryRow(ctx, `UPDATE coordination_intents SET expires_at = GREATEST(expires_at, NOW() + $6), repo_id=CASE WHEN $8 != '' THEN $8 ELSE repo_id END
 			WHERE id = (SELECT id FROM coordination_intents
 				WHERE scope_key = $1 AND (resource COLLATE "C") = $2 AND session = $3 AND intent = $4 AND agent_id = $5
-				  AND created_at > NOW() - $7::interval AND expires_at > NOW()
+				  AND created_at > NOW() - $7::interval AND expires_at > NOW() AND receipt_requested=$9
 				ORDER BY created_at DESC LIMIT 1)
-			RETURNING id, created_at, expires_at`,
-			scopeKey, resource, sessionID, intent, agentID, ttl, intentRepeatWindow.String(), repoID).Scan(&same.ID, &same.CreatedAt, &same.ExpiresAt)
+			RETURNING id, created_at, expires_at, receipt_requested, received_at`,
+			scopeKey, resource, sessionID, intent, agentID, ttl, intentRepeatWindow.String(), repoID, tracked).Scan(&same.ID, &same.CreatedAt, &same.ExpiresAt, &same.ReceiptRequested, &same.ReceivedAt)
 		if err == nil {
 			same.ScopeKey, same.Resource, same.AgentID, same.Session, same.Intent = scopeKey, resource, agentID, sessionID, intent
 			return &same, nil
@@ -978,24 +1000,25 @@ func (s *Store) LogIntent(ctx context.Context, scopeKey, resource, agentID, sess
 	id := uuid.New()
 	var createdAt, expiresAt time.Time
 	err := s.Pool.QueryRow(ctx, `INSERT INTO coordination_intents 
-		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, repo_id)
-		VALUES ($1, $2, $3, $4, $7, $5, NOW(), NOW() + $6, $8, $9)
+		(id, scope_key, resource, agent_id, session, intent, created_at, expires_at, from_person, repo_id, receipt_requested)
+		VALUES ($1, $2, $3, $4, $7, $5, NOW(), NOW() + $6, $8, $9, $10)
 		RETURNING created_at, expires_at`,
-		id, scopeKey, resource, agentID, intent, ttl, sessionID, fromPerson, repoID).Scan(&createdAt, &expiresAt)
+		id, scopeKey, resource, agentID, intent, ttl, sessionID, fromPerson, repoID, tracked).Scan(&createdAt, &expiresAt)
 	if err != nil {
 		return nil, err
 	}
 	return &Intent{
-		ID:         id,
-		ScopeKey:   scopeKey,
-		RepoID:     repoID,
-		Resource:   resource,
-		AgentID:    agentID,
-		Session:    sessionID,
-		Intent:     intent,
-		CreatedAt:  createdAt,
-		ExpiresAt:  expiresAt,
-		FromPerson: fromPerson,
+		ID:               id,
+		ScopeKey:         scopeKey,
+		RepoID:           repoID,
+		Resource:         resource,
+		AgentID:          agentID,
+		Session:          sessionID,
+		Intent:           intent,
+		CreatedAt:        createdAt,
+		ExpiresAt:        expiresAt,
+		FromPerson:       fromPerson,
+		ReceiptRequested: tracked,
 	}, nil
 }
 

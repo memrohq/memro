@@ -458,6 +458,12 @@ func (s *Server) coordinationActive(w http.ResponseWriter, r *http.Request) {
 			"expires_at":  it.ExpiresAt,
 			"from_person": it.FromPerson,
 		}
+		if it.ReceiptRequested && it.Intent != "" {
+			intentList[i]["receipt_requested"] = true
+			if it.ReceivedAt != nil {
+				intentList[i]["received_at"] = it.ReceivedAt
+			}
+		}
 		if it.WarningPending && it.Intent != "" {
 			intentList[i]["warning_pending"] = true
 			if project != nil {
@@ -564,12 +570,13 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Resource   string `json:"resource"`
-		RepoID     string `json:"repo_id"`
-		RepoName   string `json:"repo_name"`
-		Intent     string `json:"intent"`
-		SessionID  string `json:"session_id"`
-		TTLSeconds int    `json:"ttl_seconds"`
+		ReceiptRequested bool   `json:"receipt_requested"`
+		Resource         string `json:"resource"`
+		RepoID           string `json:"repo_id"`
+		RepoName         string `json:"repo_name"`
+		Intent           string `json:"intent"`
+		SessionID        string `json:"session_id"`
+		TTLSeconds       int    `json:"ttl_seconds"`
 	}
 	if err := decodeJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, "Invalid JSON body: "+err.Error())
@@ -597,13 +604,45 @@ func (s *Server) coordinationIntent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Only a signed-in person's message may answer a memro run agent's prompt: an agent's key could be a prompt-injected agent.
-	it, err := s.store.LogIntent(r.Context(), scopeKey, req.Resource, agent.ID, coordinationSession(r, agent, req.SessionID), req.Intent, ttl, agent.Via == "session", req.RepoID)
+	var it *store.Intent
+	var err error
+	session := coordinationSession(r, agent, req.SessionID)
+	if req.ReceiptRequested {
+		if !strings.HasPrefix(req.Resource, "inbox/") || req.Resource == "inbox/" {
+			httpError(w, http.StatusBadRequest, "receipts require an inbox message")
+			return
+		}
+		it, err = s.store.LogTrackedMessage(r.Context(), scopeKey, req.Resource, agent.ID, session, req.Intent, ttl, agent.Via == "session")
+	} else {
+		it, err = s.store.LogIntent(r.Context(), scopeKey, req.Resource, agent.ID, session, req.Intent, ttl, agent.Via == "session", req.RepoID)
+	}
 	if err != nil {
 		serverError(w, err, "Failed to log intent")
 		return
 	}
 	s.changed(scopeKey)
 	writeJSON(w, http.StatusOK, it)
+}
+
+// Only the recipient session in the account inbox can report pickup.
+// Do not disclose unmatched, expired, or previously recorded IDs.
+func (s *Server) coordinationMessageReceipts(w http.ResponseWriter, r *http.Request) {
+	a := agentFrom(r)
+	if !s.coordWriteAllowed(w, a) {
+		return
+	}
+	var req struct {
+		IDs []uuid.UUID `json:"ids"`
+	}
+	if err := decodeJSON(body(r), &req); err != nil || len(req.IDs) < 1 || len(req.IDs) > 50 {
+		httpError(w, http.StatusBadRequest, "ids must contain 1 to 50 message UUIDs")
+		return
+	}
+	if err := s.store.ReceiveMessages(r.Context(), coordinationScope(a), coordinationSession(r, a, ""), req.IDs); err != nil {
+		serverError(w, err, "Failed to record message receipts")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // POST /coordination/warning-receipts records hook delivery, not human reads.
