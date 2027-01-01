@@ -116,11 +116,21 @@ export async function localBackend(home = process.env.MEMRO_HOME || homedir()): 
   const { port, token } = settings;
   if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof token !== 'string' || !token) throw Error('Local coordinator unavailable.');
   const base = 'http://127.0.0.1:' + port;
-  const request = async (route: string, body?: object) => {
+  const verify = async () => {
     const nonce = randomBytes(16).toString('hex');
     const probe = await fetch(base + '/health?nonce=' + nonce, { redirect: 'error', signal: AbortSignal.timeout(400) });
     const proof = createHmac('sha256', token).update(nonce).digest('hex');
     if (!probe.ok || (await probe.json() as { proof?: string }).proof !== proof) throw Error('Unverified coordinator.');
+  };
+  const request = async (route: string, body?: object) => {
+    // The first loopback probe can time out while the coordinator is busy.
+    // Retry only that unauthenticated read with a fresh challenge. A write
+    // may already be durable even when its response never arrives.
+    try { await verify(); }
+    catch (err) {
+      if (!(err instanceof Error) || err.name !== 'TimeoutError') throw err;
+      await verify();
+    }
     const res = await fetch(base + route, {
       method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(800),
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },

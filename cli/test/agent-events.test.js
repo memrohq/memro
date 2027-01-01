@@ -107,7 +107,21 @@ test("shutdown cancels a queued update before ending subscribers", async () => {
   assert.equal(writes, 1);
 });
 
-test("agent list cold-starts the installed restart-capable coordinator", { timeout: 20000 }, async t => {
+test("the standalone coordinator refuses port zero without a SQLite writer lock", {
+  skip: !process.allowedNodeEnvironmentFlags.has("--no-experimental-sqlite"),
+}, async t => {
+  const { spawnSync } = await import("../src/child.js");
+  const { fileURLToPath } = await import("node:url");
+  const home = coordinatorHome(t, "memro-runtime-no-sqlite-");
+  const child = spawnSync(process.execPath, ["--no-experimental-sqlite", fileURLToPath(new URL("../src/local.js", import.meta.url))], {
+    cwd: home, env: { ...process.env, MEMRO_LOCAL_PORT: "0" }, encoding: "utf8", timeout: 5000,
+  });
+  assert.ifError(child.error);
+  assert.equal(child.status, 1);
+  assert.match(child.stderr, /MEMRO_LOCAL_PORT=0 requires node:sqlite/);
+});
+
+test("two agent list launches wait for the installed writer-lock winner", { timeout: 20000 }, async t => {
   const { default: fs } = await import("node:fs");
   const { default: path } = await import("node:path");
   const { fileURLToPath } = await import("node:url");
@@ -118,45 +132,73 @@ test("agent list cold-starts the installed restart-capable coordinator", { timeo
   const dir = path.join(state, "hooks");
   fs.mkdirSync(state, { recursive: true });
   fs.writeFileSync(path.join(state, "local.json"), '{"enabled":true}');
-  // Run the real installed entry point. Reserve an ephemeral port in the
-  // test process and release it immediately before starting the CLI.
-  const { createServer } = await import("node:net");
-  const probe = createServer();
-  await new Promise((resolve, reject) => probe.once("error", reject).listen(0, "127.0.0.1", resolve));
-  const port = probe.address().port;
-  await new Promise(resolve => probe.close(resolve));
-  assert.notEqual(port, 47817);
-  const health = "http://127.0.0.1:" + port + "/health";
+  // Let the daemon own the ephemeral bind, without a close/rebind race.
+  const registration = path.join(state, "local.json");
   try {
     // The CLI starts a detached grandchild. Wait for the CLI's exit, not EOF
     // on a pipe that a Windows descendant could keep open until home cleanup.
-    const output = path.join(home, "list.json");
-    const fd = fs.openSync(output, "w");
-    try {
-      const child = spawn(process.execPath, [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "agent", "list"],
-        { cwd: home, env: { ...process.env, MEMRO_HOME: ".", MEMRO_API_KEY: "observer-fixture", MEMRO_API_URL: "http://127.0.0.1:1", MEMRO_LOCAL_PORT: String(port), MEMRO_DISABLE_AUTO_UPDATE: "1" },
-          stdio: ["ignore", fd, "pipe"], timeout: 15000, signal: t.signal });
-      let diagnostic = "";
-      child.stderr.on("data", chunk => { diagnostic += chunk; });
-      const [code, signal] = await once(child, "exit");
-      assert.equal(code, 0, "agent list exited with " + (signal || code) + " " + diagnostic);
-    } finally {
-      fs.closeSync(fd);
+    // Race startup, not hook installation. Hold the actual SQLite writer
+    // until its competitor observes SQLITE_BUSY, then delay registration.
+    const { installHookFiles } = await import("../src/clients.js");
+    installHookFiles(dir);
+    const preload = path.join(home, "cold-start.cjs");
+    const lost = path.join(home, "lost-lock");
+    fs.writeFileSync(preload, `
+      if (process.argv[1]?.endsWith("memro-local.mjs")) {
+        const fs = require("node:fs");
+        const lost = require("node:path").join(__dirname, "lost-lock");
+        const proto = require("node:sqlite").DatabaseSync.prototype;
+        const exec = proto.exec;
+        const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+        proto.exec = function(sql) {
+          if (sql !== "BEGIN EXCLUSIVE") return exec.call(this, sql);
+          try { exec.call(this, sql); } catch (err) {
+            if (err.errcode === 5) fs.writeFileSync(lost, String(process.pid));
+            throw err;
+          }
+          const limit = Date.now() + 5000;
+          while (!fs.existsSync(lost) && Date.now() < limit) sleep(20);
+          sleep(2500);
+        };
+      }
+    `);
+    async function launch(id) {
+      const output = path.join(home, "list-" + id + ".json");
+      const fd = fs.openSync(output, "w");
+      try {
+        const child = spawn(process.execPath, [fileURLToPath(new URL("../bin/memro.js", import.meta.url)), "agent", "list"],
+          { cwd: home, env: { ...process.env, NODE_OPTIONS: `--require="${preload.replaceAll("\\", "/")}"`, MEMRO_HOME: ".", MEMRO_API_KEY: "observer-fixture", MEMRO_API_URL: "http://127.0.0.1:1", MEMRO_LOCAL_PORT: "0", MEMRO_DISABLE_AUTO_UPDATE: "1" },
+            stdio: ["ignore", fd, "pipe"], timeout: 15000, signal: t.signal });
+        let diagnostic = "";
+        child.stderr.on("data", chunk => { diagnostic += chunk; });
+        const [code, signal] = await once(child, "exit");
+        assert.equal(code, 0, "agent list exited with " + (signal || code) + " " + diagnostic);
+      } finally {
+        fs.closeSync(fd);
+      }
+      assert.deepEqual(JSON.parse(fs.readFileSync(output, "utf8")), []);
     }
-    assert.deepEqual(JSON.parse(fs.readFileSync(output, "utf8")), []);
+    // Wait for both exits before removing the winner's registration, even
+    // when the other CLI failed early.
+    const runs = await Promise.allSettled([launch(1), launch(2)]);
+    assert.ok(fs.existsSync(lost), "expected one launcher to lose the writer lock");
+    for (const run of runs) if (run.status === "rejected") throw run.reason;
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).type, "module");
-    const local = JSON.parse(fs.readFileSync(path.join(state, "local.json"), "utf8"));
-    assert.equal(local.port, port);
+    const local = JSON.parse(fs.readFileSync(registration, "utf8"));
+    const { port } = local;
+    assert.ok(Number.isInteger(port) && port > 0 && port !== 47817);
     const memory = await fetch("http://127.0.0.1:" + port + "/search?query=fixture", {
       headers: { Authorization: "Bearer " + local.token }, signal: AbortSignal.timeout(2000),
     });
     assert.equal(memory.status, 200, "observer overrides must not switch an offline daemon to cloud");
     await memory.text();
   } finally {
-    fs.rmSync(path.join(state, "local.json"), { force: true });
+    let port;
+    try { ({ port } = JSON.parse(fs.readFileSync(registration, "utf8"))); } catch { /* startup failed */ }
+    fs.rmSync(registration, { force: true });
     const deadline = Date.now() + 5000;
-    for (;;) {
-      const response = await fetch(health, { signal: AbortSignal.timeout(1000) }).catch(() => null);
+    while (port && port !== 47817) {
+      const response = await fetch("http://127.0.0.1:" + port + "/health", { signal: AbortSignal.timeout(1000) }).catch(() => null);
       if (!response) break;
       await response.body?.cancel();
       assert.ok(Date.now() < deadline, "coordinator outlived its registration");

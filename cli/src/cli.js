@@ -487,9 +487,13 @@ async function offlineCoordinator({ installed = false } = {}) {
   const reach = async () => {
     const { port, token } = readLocal();
     if (!port || !token) return null;
-    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(300) }).catch(() => null);
+    const nonce = installed ? randomUUID() : "";
+    const res = await fetch(`http://127.0.0.1:${port}/health` + (nonce ? "?nonce=" + nonce : ""), {
+      redirect: "error", signal: AbortSignal.timeout(300),
+    }).catch(() => null);
     if (!res?.ok) return null;
     const health = await res.json().catch(() => null);
+    if (!health || (nonce && health.proof !== createHmac("sha256", token).update(nonce).digest("hex"))) return null;
     return { url: `http://127.0.0.1:${port}`, token, memoryMaxChars: health?.memory_max_chars,
       localEmbeddings: health?.local_embeddings };
   };
@@ -511,9 +515,13 @@ async function offlineCoordinator({ installed = false } = {}) {
       cwd: path.parse(script).root, detached: true, stdio: "ignore",
       env,
     });
-    child.on("error", () => {});
+    let failed = false;
+    child.once("error", () => { failed = true; });
     child.unref();
-    for (let i = 0; i < 20 && !target; i++) {
+    // The losing child exits before the writer-lock winner publishes its
+    // listener. Both launchers must allow the same cold-start window.
+    const deadline = performance.now() + 10000;
+    while (!target && !failed && performance.now() < deadline) {
       await new Promise((done) => setTimeout(done, 100));
       target = await reach();
     }

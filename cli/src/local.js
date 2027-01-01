@@ -1244,10 +1244,19 @@ export function startFast(port) {
 if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1] || ".")).href) {
   // A second copy finds the port taken and exits: one coordinator per machine.
   const settings = readLocal();
-  const startNode = (fallback = false) => serve({ fallback, port: Number(process.env.MEMRO_LOCAL_PORT) || settings.port || DEFAULT_PORT,
-    restart: import.meta.url.endsWith("/memro-local.mjs") ? restartCoordinator : null, onHomeGone: () => process.exit(0) }).then((s) => {
-    for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { s.close(); process.exit(0); });
-  }, () => process.exit(0));
+  const startNode = (fallback = false) => {
+    const ephemeral = process.env.MEMRO_LOCAL_PORT === "0";
+    // Without the SQLite writer lock the fixed port is the only exclusion.
+    if (ephemeral && !sqliteAvailable()) {
+      console.error("MEMRO_LOCAL_PORT=0 requires node:sqlite. Use a fixed port instead.");
+      process.exit(1);
+    }
+    const port = ephemeral ? 0 : Number(process.env.MEMRO_LOCAL_PORT) || settings.port || DEFAULT_PORT;
+    return serve({ fallback, port,
+      restart: import.meta.url.endsWith("/memro-local.mjs") ? restartCoordinator : null, onHomeGone: () => process.exit(0) }).then((s) => {
+      for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { s.close(); process.exit(0); });
+    }, () => process.exit(0));
+  };
   if (settings.engine !== "blood") startNode();
   else if (settings.enabled) {
     // A hook can restart the chosen coordinator after a crash. If the binary
