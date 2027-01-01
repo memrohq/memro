@@ -18,6 +18,7 @@ type card struct {
 	ticket
 	progress
 	Assignee, Due string
+	Blockers      []string
 }
 type lane struct {
 	Name  string
@@ -39,8 +40,10 @@ func (g *gateway) snapshot() screen {
 	for _, name := range []string{"blocked", "ready", "working", "review", "done"} {
 		s.Lanes = append(s.Lanes, lane{Name: name})
 	}
+	stages := make(map[string]progress, len(b.Plan.Tasks))
 	for _, t := range b.Plan.Tasks {
 		r, x := g.effective(t)
+		stages[t.ID] = r
 		c := card{ticket: t, progress: r}
 		c.Assignee = r.Owner
 		if x.device != nil {
@@ -50,9 +53,29 @@ func (g *gateway) snapshot() screen {
 			s.Done++
 		}
 		s.All = append(s.All, c)
+	}
+	// Resolve prerequisites after every card has its live owner and stage.
+	// The plan can list a dependent before its prerequisites.
+	for i := range s.All {
+		c := &s.All[i]
+		if c.Stage == "blocked" {
+			if b.Suspended[c.Assignee] {
+				c.Blockers = append(c.Blockers, "Owner @"+c.Assignee+" is suspended. Ask the host to restore access or reassign this ticket.")
+			}
+			var waiting []string
+			for _, id := range c.After {
+				dep := stages[id]
+				if dep.Stage != "done" {
+					waiting = append(waiting, fmt.Sprintf("%s (@%s, %s)", id, dep.Owner, dep.Stage))
+				}
+			}
+			if len(waiting) > 0 {
+				c.Blockers = append(c.Blockers, "Waiting on "+strings.Join(waiting, ", "))
+			}
+		}
 		for i, l := range s.Lanes {
-			if l.Name == r.Stage {
-				s.Lanes[i].Cards = append(l.Cards, c)
+			if l.Name == c.Stage {
+				s.Lanes[i].Cards = append(l.Cards, *c)
 			}
 		}
 	}
@@ -80,7 +103,11 @@ func (g *gateway) view(tab string) string {
 			fmt.Fprintf(&text, "\n%s (%d)\n", strings.ToUpper(l.Name), len(l.Cards))
 			for _, c := range l.Cards {
 				fmt.Fprintf(&text, "  %s  v%d  %s  @%s  %s\n", c.ID, c.Revision, c.Title, c.progress.Owner, c.Path)
-				if len(c.After) > 0 {
+				if len(c.Blockers) > 0 {
+					for _, line := range c.Blockers {
+						fmt.Fprintf(&text, "    %s\n", line)
+					}
+				} else if len(c.After) > 0 {
 					fmt.Fprintf(&text, "    after %s\n", strings.Join(c.After, ", "))
 				}
 				if c.Due != "" {
