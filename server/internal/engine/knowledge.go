@@ -515,13 +515,21 @@ type chainWalk struct {
 }
 
 // bfsWalks follows outgoing edges from start up to maxDepth hops and returns
-// every walk that reached the depth limit.
+// paths that end at a visible leaf or the depth limit. Edges alone never
+// authorize a node, even when a caller supplies an unfiltered graph.
 func bfsWalks(start uuid.UUID, nodes []chainNode, edges []domain.Relation, maxDepth int) []chainWalk {
 	type item struct {
 		id    uuid.UUID
 		path  []uuid.UUID
 		conf  float32
 		depth int
+	}
+	visible := make(map[uuid.UUID]bool, len(nodes))
+	for _, n := range nodes {
+		visible[n.ID] = true
+	}
+	if !visible[start] {
+		return nil
 	}
 	var walks []chainWalk
 	queue := []item{{start, []uuid.UUID{start}, 1, 0}}
@@ -531,7 +539,7 @@ func bfsWalks(start uuid.UUID, nodes []chainNode, edges []domain.Relation, maxDe
 		var next []domain.Relation
 		if cur.depth < maxDepth {
 			for _, e := range edges {
-				if e.From == cur.id && !slices.Contains(cur.path, e.To) {
+				if e.From == cur.id && visible[e.To] && !slices.Contains(cur.path, e.To) {
 					next = append(next, e)
 				}
 			}

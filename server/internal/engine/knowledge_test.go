@@ -404,3 +404,21 @@ func TestFuseRRFEqualRanksPreserveFirstListPriority(t *testing.T) {
 		first, second = second, first
 	}
 }
+
+func TestBFSWalksStayWithinVisibleNodes(t *testing.T) {
+	a, b, hidden := uuid.New(), uuid.New(), uuid.New()
+	nodes := []chainNode{{a, "visible"}, {b, "also visible"}}
+	edges := []domain.Relation{
+		{From: a, To: hidden, Confidence: 1},
+		{From: a, To: b, Confidence: 0.5},
+		{From: b, To: hidden, Confidence: 1},
+		{From: hidden, To: b, Confidence: 1},
+	}
+	walks := bfsWalks(a, nodes, edges, 2)
+	if len(walks) != 1 || len(walks[0].Path) != 2 || walks[0].Path[1] != b || walks[0].Confidence != 0.5 {
+		t.Fatalf("want just the visible short path, got %+v", walks)
+	}
+	if got := bfsWalks(hidden, nodes, edges, 2); len(got) != 0 {
+		t.Fatalf("unexpected walk from a missing start: %+v", got)
+	}
+}
