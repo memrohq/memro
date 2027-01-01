@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "../src/child.js";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
