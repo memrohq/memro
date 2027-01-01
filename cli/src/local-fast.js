@@ -9,7 +9,7 @@ import { once } from "node:events";
 import { setTimeout as wait } from "node:timers/promises";
 import { execFileSync } from "./child.js";
 import { installHookFiles, tempPath, writeFileSafely } from "./clients.js";
-import { acquireWriter, lightDatabase, openLightStore, sqliteAvailable } from "./light-store.js";
+import { acquireWriter, openLightStore, sqliteAvailable } from "./light-store.js";
 import { DEFAULT_PORT, fastBinary, localFile, memoryFile, readLocal, startFast } from "./local.js";
 
 export function requireFast(platform = process.platform, arch = process.arch) {
@@ -95,7 +95,7 @@ async function proof(settings) {
   return body;
 }
 
-async function stop(settings) {
+export async function stopCoordinator(settings) {
   if (!settings.pid) return;
   const health = await proof(settings);
   if (!health) {
@@ -116,21 +116,20 @@ export async function switchEngine({ fast, enabled }) {
   const dir = path.dirname(file);
   const settings = readLocal();
   if (fast) {
-    if (fs.existsSync(memoryFile())) throw Error("Start Node once to finish the SQLite migration before enabling fast mode.");
     if (!sqliteAvailable()) throw Error("Fast mode requires node:sqlite to verify the backup. Update Node first.");
     await installBlood(fastBinary());
     requireFast();
     if (!installHookFiles(path.join(dir, "hooks"))) throw Error("Could not refresh the installed coordinator. Check the CLI version and retry.");
   }
-  await stop(settings);
+  await stopCoordinator(settings);
   const unlock = acquireWriter(dir);
   const next = { ...settings, enabled };
   delete next.pid;
   delete next.engine;
   try {
     if (fast) {
-      const database = lightDatabase(memoryFile());
-      if (!fs.existsSync(database)) openLightStore(memoryFile()).close();
+      const database = memoryFile();
+      openLightStore(database).close();
       await ensureBackup(database);
       const port = Number(process.env.MEMRO_LOCAL_PORT);
       next.port = port && port !== DEFAULT_PORT ? port : 0;

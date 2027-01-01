@@ -185,13 +185,10 @@ test("Light shows the measured download and only offers configured providers", a
   assert.match(prompts[1].items[2].hint, /existing and new memories/);
 });
 
-test("an older Node keeps keyword search without discovery or downloads", async () => {
+test("an older Node refuses Light before discovery or downloads", async () => {
   const { prompts, options } = setup("light", "keywords");
-  const lines = [];
-  const answer = await chooseMemorySetup({ ...options, sqlite: () => false, discover: unused, info: s => lines.push(s) });
-  assert.equal(answer.config.provider, "keywords");
+  await assert.rejects(chooseMemorySetup({ ...options, sqlite: () => false, discover: unused }), /Update Node.*22\.13.*node:sqlite/);
   assert.equal(prompts.length, 1);
-  assert.match(lines.join(" "), /Update Node/);
 });
 
 test("local server shortcuts keep using local tools without a cloud login", async t => {
@@ -246,8 +243,7 @@ test("Back from search skips fixed storage, even when returning from Tools", asy
   }
 });
 
-test("fixed file storage on old Node skips both pickers", async () => {
-  const answer = await chooseMemorySetup({ where: "local", sqlite: () => false,
-    server: () => ({ available: false }), choose: unused, discover: unused });
-  assert.equal(answer.config.provider, "keywords");
+test("a machine without SQLite or Docker refuses before asking about models", async () => {
+  await assert.rejects(chooseMemorySetup({ where: "local", sqlite: () => false,
+    server: () => ({ available: false }), choose: unused, discover: unused }), /Update Node.*22\.13/);
 });

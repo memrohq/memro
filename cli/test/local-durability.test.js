@@ -139,16 +139,13 @@ for (const engine of ["Node", ...(process.env.MEMRO_BLOOD_TEST_BINARY ? ["Blood"
     }
     for (const save_id of ["", null, 123, "invalid", note.save_id.toUpperCase()]) await save(again, { save_id }, 400);
     await again.crash();
-    if (sqliteAvailable()) {
-      const store = openLightStore(path.join(state.home, ".memro", "local-memory.json"));
-      try { store.db.exec("UPDATE notes SET exported=1"); } finally { store.close(); }
-    }
+    const store = openLightStore(path.join(state.home, ".memro", "local-memory.sqlite"));
+    try { store.db.exec("UPDATE notes SET exported=1"); } finally { store.close(); }
     if (engine === "Blood") fs.writeFileSync(path.join(state.home, ".memro", "local.json"), '{"enabled":true,"engine":"node"}');
     const last = engine === "Node" && process.env.MEMRO_BLOOD_TEST_BINARY ? await native() : await node();
     assert.equal((await save(last)).id, receipts[0].id);
-    const activeCount = sqliteAvailable() ? 0 : 1;
-    assert.equal((await save(last, { save_id: undefined })).stored, activeCount + 1);
-    assert.equal((await save(last, { save_id: undefined })).stored, activeCount + 2);
+    assert.equal((await save(last, { save_id: undefined })).stored, 1);
+    assert.equal((await save(last, { save_id: undefined })).stored, 2);
   });
 
   test(engine + " a receipt consumes only the offered handoff across crashes", async t => {

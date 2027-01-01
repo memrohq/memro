@@ -8,7 +8,6 @@ import path from "node:path";
 import test from "node:test";
 import { startBlood } from "../test-support/blood.js";
 import { createLocalMemory } from "../src/local.js";
-import { lightDatabase, sqliteAvailable } from "../src/light-store.js";
 
 // Synthetic strings only. Test the same inputs through both real write paths.
 for (const engine of ["Node", "Blood"]) test(engine + " checks secrets before indexing or saving", {
@@ -16,7 +15,7 @@ for (const engine of ["Node", "Blood"]) test(engine + " checks secrets before in
 }, async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-scan-"));
   const dir = path.join(home, ".memro");
-  const file = path.join(dir, "local-memory.json");
+  const file = path.join(dir, "local-memory.sqlite");
   const marker = path.join(dir, "scan-secrets");
   const stops = [];
   t.after(async () => {
@@ -59,12 +58,10 @@ for (const engine of ["Node", "Blood"]) test(engine + " checks secrets before in
   }
   assert.deepEqual((await search())[1].results, []);
   assert.equal((await save({ content: "Discuss API_KEY=$EXAMPLE and task-abcdef0123456789" }))[0], 200);
-  if (sqliteAvailable()) {
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(lightDatabase(file), {readOnly:true});
-    try {
-      assert.equal(db.prepare("SELECT count(*) n FROM notes").get().n, 2);
-      assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
-    } finally { db.close(); }
-  }
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT count(*) n FROM notes").get().n, 2);
+    assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+  } finally { db.close(); }
 });

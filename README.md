@@ -24,17 +24,19 @@ npx --yes memro-cli@latest quickstart
 
 Append `claude` or `codex` to choose the tool directly. The sample is removed after the check. Open or restart your tool to start using Memro.
 
-**Connect an account** to share memory across machines and teammates.
+**Connect an account** on Node.js 18 or newer to share memory across machines and teammates.
 
 ```bash
 npx memro-cli connect
 ```
 
-Or with no account, where nothing leaves your machine:
+**Work offline** with Node.js 22.13 or newer and built-in `node:sqlite`. Older versions prompt you to update before setup.
 
 ```bash
 npx memro-cli connect --offline
 ```
+
+On upgrade, Memro imports existing local notes into SQLite once, verifies the count and keeps the original as `local-memory.json.migrated`.
 
 | | Without Memro | With Memro |
 |---|---|---|

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
-import { lightCoverage, lightDatabase, sqliteAvailable } from "./light-store.js";
+import { lightCoverage, lightDatabase, sqliteAvailable, sqliteMessage } from "./light-store.js";
 import { installModel, localProfile, modelDir, modelFilesStatus, profileFor } from "./light-model.js";
 
 // The worker already drains its FIFO serially. Admit a burst while bounding
@@ -38,7 +38,7 @@ export function lightSetupSummary(file) {
     }
     case "keywords": return {
       label: "Local memory · keyword search matches words and may miss paraphrases. " +
-        (sqliteAvailable() ? "Download the local model for semantic search with " : "Update Node to enable node:sqlite, then run ") +
+        "Download the local model for semantic search with " +
         `npx memro-cli embeddings use local --model ${localProfile.model} --yes`,
     };
     case "local": return { label: "Local memory · on-device model selected" };
@@ -49,6 +49,7 @@ export function lightSetupSummary(file) {
 
 // Report saved configuration and on-disk coverage, never provider health.
 export function lightSearchStatus(file) {
+  if (!sqliteAvailable()) return sqliteMessage;
   const { provider, profile } = savedSearch(file);
   if (provider === "keywords") return "Light search is configured for keywords only.";
   if (!profile) return "Cannot read Light search settings. Run memro connect to choose a search option.";
@@ -58,7 +59,6 @@ export function lightSearchStatus(file) {
   const detail = provider === "local" ? (profile.bytes / 1e6).toFixed(1) + " MB download · on device"
     : provider === "ollama" ? "local service" : "sends notes and searches to the provider · API charges may apply";
   let prefix = "Configured Light search · " + label + " · " + detail + "\n";
-  if (!sqliteAvailable()) return prefix + "Index unavailable in this Node runtime. Use Node with node:sqlite.";
   if (provider === "local") {
     const status = modelFilesStatus(modelDir(path.dirname(file), profile.model), profile.assets);
     prefix += status === "verified" ? "On-device model files verified.\n"

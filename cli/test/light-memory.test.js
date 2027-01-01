@@ -95,53 +95,96 @@ test("cloud upgrade transfers SQLite rows once and retries only failed batches",
   assert.equal(batches[2][0].project_id, "billing");
 });
 
-test("a runtime without SQLite cannot fork migrated notes and can still coordinate", {
+test("a runtime downgrade refuses offline startup and preserves the SQLite database", {
   skip: sqlite.skip || !process.allowedNodeEnvironmentFlags.has("--no-experimental-sqlite"),
 }, t => {
   const home = path.dirname(fixture(t));
-  const file = path.join(home, ".memro", "local-memory.json");
+  const file = path.join(home, ".memro", "local-memory.sqlite");
   const store = openLightStore(file);
   store.insert({ id: "kept", content: "private decision" });
   store.close();
-  const before = fs.readFileSync(lightDatabase(file));
+  const before = fs.readFileSync(file);
   const child = spawnSync(process.execPath, ["--no-experimental-sqlite", "--input-type=module", "-e", `
     import assert from "node:assert/strict";
-    import fs from "node:fs";
-    import { serve, createLocalMemory, memoryFile } from ${JSON.stringify(new URL("../src/local.js", import.meta.url).href)};
-    const server = await serve({ port: 0, cloud: null });
-    try {
-      const url = "http://127.0.0.1:" + server.port;
-      const headers = { Authorization: "Bearer " + server.token };
-      const active = await fetch(url + "/coordination/active", { headers });
-      assert.equal(active.status, 200);
-      await active.json();
-      for (const [route, options] of [["/search?query=decision", {}],
-        ["/memory", { method: "POST", body: JSON.stringify({ content: "wrong store" }) }]]) {
-        const res = await fetch(url + route, { headers, ...options });
-        assert.equal(res.status, 503);
-        const detail = await res.json();
-        assert.equal(detail.code, "sqlite_required");
-        assert.ok(detail.message.includes("Node 22.13"));
-        assert.doesNotMatch(detail.message, /private decision/);
-      }
-      // Fresh legacy installs retain keyword search. Stop serving the stale
-      // snapshot if a newer Node creates a SQLite database while we run.
-      const file = memoryFile().replace("local-memory.json", "legacy.json");
-      const legacy = createLocalMemory({ file });
-      assert.equal(legacy.remember({ content: "apples" })[0], 200);
-      assert.equal(legacy.search({ query: "apples" })[1].results.length, 1);
-      const before = fs.readFileSync(file);
-      fs.writeFileSync(file.slice(0, -5) + ".sqlite", "");
-      assert.equal(legacy.remember({ content: "pears" })[0], 503);
-      assert.equal(legacy.search({ query: "apples" })[0], 503);
-      assert.deepEqual(fs.readFileSync(file), before);
-      legacy.close();
-    } finally { server.close(); }
+    import { serve, createLocalMemory } from ${JSON.stringify(new URL("../src/local.js", import.meta.url).href)};
+    assert.throws(() => createLocalMemory(), { code: "sqlite_required" });
+    await assert.rejects(serve({ port: 0, cloud: null }), { code: "sqlite_required" });
   `], { env: { ...process.env, HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_KEYCHAIN: "off",
-    MEMRO_API_KEY: "", MEMRO_API_URL: "" }, timeout: 15000, encoding: "utf8" });
+    MEMRO_LOCAL_PORT: "0", MEMRO_API_KEY: "", MEMRO_API_URL: "" }, timeout: 15000, encoding: "utf8" });
   assert.equal(child.status, 0, child.stderr);
+  assert.equal(fs.existsSync(path.join(home, ".memro", "local-memory.json")), false);
+  assert.deepEqual(fs.readFileSync(file), before);
+});
+
+test("migration checks the row count before committing or renaming the source", sqlite, t => {
+  const file = fixture(t);
+  const store = openLightStore(file);
+  store.insert({ content: "already here" });
+  store.db.exec("CREATE TRIGGER ignore_note BEFORE INSERT ON notes BEGIN SELECT RAISE(IGNORE); END");
+  store.close();
+  const raw = '[{"content":"keep me"}]';
+  fs.writeFileSync(file, raw);
+  assert.throws(() => openLightStore(file), /count/i);
+  assert.equal(fs.readFileSync(file, "utf8"), raw);
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  const db = new DatabaseSync(lightDatabase(file));
+  try { db.exec("DROP TRIGGER ignore_note"); } finally { db.close(); }
+  const retry = openLightStore(file);
+  try { assert.deepEqual(retry.records().map(r => r.content), ["already here", "keep me"]); }
+  finally { retry.close(); }
+});
+
+test("two concurrent migrations keep one copy and accept the other writer's verified backup", sqlite, async t => {
+  const { Worker } = await import("node:worker_threads");
+  const file = fixture(t);
+  const raw = '[{"id":"one","content":"東京"},{"id":"two","content":"test"}]';
+  fs.writeFileSync(file, raw);
+  const barrier = new SharedArrayBuffer(4);
+  const module = new URL("../src/light-store.js", import.meta.url).href;
+  // Both imports have committed before either process tries the Windows rename.
+  const run = () => new Promise((resolve, reject) => {
+    const worker = new Worker(`
+      const { workerData: { file, barrier, moduleURL } } = require("node:worker_threads");
+      const fs = require("node:fs");
+      const ready = new Int32Array(barrier);
+      const rename = fs.renameSync;
+      fs.renameSync = (src, dst) => {
+        if (src === file) {
+          Atomics.add(ready, 0, 1);
+          Atomics.notify(ready, 0);
+          if (Atomics.wait(ready, 0, 1, 10000) === "timed-out") throw Error("second migration did not arrive");
+        }
+        rename(src, dst);
+      };
+      import(moduleURL).then(({ openLightStore }) => openLightStore(file).close());
+    `, { eval: true, workerData: { file, barrier, moduleURL: module } });
+    worker.once("error", reject);
+    worker.once("exit", code => code ? reject(Error("worker exited " + code)) : resolve());
+  });
+  await Promise.all([run(), run()]);
+  assert.equal(fs.readFileSync(file + ".migrated", "utf8"), raw);
   assert.equal(fs.existsSync(file), false);
-  assert.deepEqual(fs.readFileSync(lightDatabase(file)), before);
-  const reopened = openLightStore(file);
-  try { assert.deepEqual(reopened.records().map(row => row.id), ["kept"]); } finally { reopened.close(); }
+  const store = openLightStore(file);
+  try { assert.deepEqual(store.records(), JSON.parse(raw)); } finally { store.close(); }
+});
+
+test("a missing migration source with an unrelated backup is not a completed rename", sqlite, t => {
+  const file = fixture(t);
+  const raw = '[{"content":"new history"}]';
+  fs.writeFileSync(file, raw);
+  fs.writeFileSync(file + ".migrated", "[]");
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, "renameSync", (src, dst) => {
+    if (src !== file) return rename(src, dst);
+    rename(src, file + ".moved");
+    throw Object.assign(Error("missing source"), { code: "ENOENT" });
+  });
+  assert.throws(() => openLightStore(file), { code: "ENOENT" });
+  mock.mock.restore();
+  assert.equal(fs.readFileSync(file + ".migrated", "utf8"), "[]");
+  fs.renameSync(file + ".moved", file);
+  const store = openLightStore(file);
+  try { assert.deepEqual(store.records(), JSON.parse(raw)); } finally { store.close(); }
+  const alternate = fs.readdirSync(path.dirname(file)).find(n => n.startsWith("local-memory.json.migrated."));
+  assert.equal(fs.readFileSync(path.join(path.dirname(file), alternate), "utf8"), raw);
 });

@@ -170,3 +170,17 @@ test("an offline rebuild repairs a corrupt vector and refreshes cached recall in
       assert.fail("coordinator kept using the stale index");
     } finally { await memory.close(); }
   });
+
+test("rebuild migrates a legacy-only history and indexes each note once", sqlite, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-rebuild-migration-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  await configureLight(home, config);
+  const legacy = path.join(home, "local-memory.json");
+  const file = path.join(home, "local-memory.sqlite");
+  const raw = '[{"content":"old decision"}]';
+  fs.writeFileSync(legacy, raw);
+  t.mock.method(globalThis, "fetch", ollama(() => [1, 0]));
+  assert.equal((await rebuildLight(file)).count, 1);
+  assert.equal((await rebuildLight(file)).count, 1);
+  assert.equal(fs.readFileSync(legacy + ".migrated", "utf8"), raw);
+});
