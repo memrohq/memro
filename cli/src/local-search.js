@@ -160,10 +160,14 @@ function questionHints(query, wanted) {
 // Prefer nearby topic terms over incidental mentions scattered through a
 // long exchange. In personal questions, distinguish the user's own account
 // from suggestions in a reply. Ordinary notes need no speaker labels.
-function passageBonus(content, { subject, personal }) {
+function passageBonus(content, { subject, personal }, tokenize) {
   const user = personal && /^User:\s*([\s\S]*?)(?:\nAssistant:|$)/i.exec(content);
   const text = user ? user[1] : content;
-  const tokens = terms(text);
+  const { tokens, title } = tokenize(text);
+  // The GitHub connector repeats the title on each chunk. Two different
+  // subject terms there carry more evidence than a passing mention in a reply.
+  const heading = title ? title.filter(t => subject.has(t)).length : 0;
+  const titleBonus = heading >= 2 ? 0.5 * heading / subject.size : 0;
   const positions = new Map();
   let best = 0;
   for (let i = 0; i < tokens.length; i++) {
@@ -175,7 +179,7 @@ function passageBonus(content, { subject, personal }) {
     if (best === subject.size) break;
   }
   const coverage = best / subject.size;
-  return (best >= 2 ? 0.28 * coverage : 0) + (user ? 0.8 * coverage : 0);
+  return titleBonus + (best >= 2 ? 0.28 * coverage : 0) + (user ? 0.8 * coverage : 0);
 }
 
 function dayRange(day, now) {
@@ -288,6 +292,21 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
   // The local coordinator replaces the array on every write. Mutable
   // callers instead get a fresh visibility check on every search.
   let snapshot;
+  // Reranking repeatedly tokenizes the top 20 passages. Cache only their
+  // terms within this index, never scores, eligibility, or query results.
+  // Bound both the number and size of strings held by long-running workers.
+  const passages = new Map();
+  function passageTerms(text) {
+    const known = passages.get(text);
+    if (known) return known;
+    const label = /^\[GitHub [^/\s]+\/[^#\s]+#\d+ · ([^\n]+)\]\r?\n/.exec(text)?.[1];
+    const entry = { tokens: terms(text), title: label ? [...new Set(terms(label))] : null };
+    if (text.length <= 4096) {
+      if (passages.size >= 512) passages.delete(passages.keys().next().value);
+      passages.set(text, entry);
+    }
+    return entry;
+  }
   const starts = new Map(), ends = new Map();
   function addWord(index, key, word) {
     const list = index.get(key);
@@ -311,6 +330,7 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
     docs.length = 0;
     postings.clear();
     repeated.clear();
+    passages.clear();
     starts.clear();
     ends.clear();
     snapshot = undefined;
@@ -554,7 +574,7 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
       const hits = distinct ? distinctHits(items, scores, count, compare, touched) : bestHits(scores, count, compare, touched);
       if (hints && hits.length > 1) {
         const candidates = hits.slice(0, 20);
-        const bonus = new Map(candidates.map(i => [i, passageBonus(searchableContent(items[i].content), hints)]));
+        const bonus = new Map(candidates.map(i => [i, passageBonus(searchableContent(items[i].content), hints, passageTerms)]));
         candidates.sort((a, b) => {
           if (datedExact?.has(a) !== datedExact?.has(b) || literal?.has(a) !== literal?.has(b) ||
               ((literal || semantic) && complete(a) !== complete(b))) return compare(a, b);
