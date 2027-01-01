@@ -65,7 +65,11 @@ test build. Neither engine starts the helper automatically.
    screenshots and shared terminal logs. Repeat with a different alias for
    each device, including any host user who wants to join.
 5. Enter `claim src/main.go` on one client, then `claim src` on the other.
-   Expect `granted` then `blocked`. Use `active` to see shared claims,
+   Expect `granted` then `blocked`. A blocked claim or check can include a
+   `blocked_by` entry with the same relative path, device alias and expiry
+   visible in `active`. A private local hold or an unconfirmed lookup stays
+   anonymous. Either way, wait and retry. An expiry time is never a grant.
+   Use `active` to see shared claims,
    `check src/main.go` to confirm ownership and `release src/main.go` to
    let the second client retry. Only edit with a confirmed live grant.
    Reissue the claim before the displayed expiry to renew (up to 60 seconds).
@@ -168,6 +172,10 @@ new pairing. Pairing still expires after ten minutes. No device key is saved.
 ### Run one ticket
 
 1. Read `board` for IDs and revisions, and `coverage` for acceptance criteria.
+   A blocked ticket lists the prerequisites still awaiting approval, with each
+   current owner and stage. If its owner is suspended, the board also explains
+   how the host can unblock it. Private HTML exports show the same information
+   at the time of export.
    The host can use `assign form v1 ben` to change an owner. Refresh after
    changes. Stale revisions are refused.
 2. For an unchanged plan, Ada enters `start form v1`. Only a confirmed
@@ -192,9 +200,17 @@ owners, reviews, suspensions and last 256 activity events beside the plan in
 After restart, pair again and reacquire claims. In-progress work returns to
 ready. The original grant may still block for up to 60 seconds. A corrupt
 checkpoint or changed plan stops loading. To use a revised plan, create a
-new file and review it separately. After a crash, remove the empty
-`login.json.lock` directory only after confirming no host is running.
-Use `quit` for normal shutdown.
+new file and review it separately. Use `quit` for normal shutdown.
+
+Keep the plan and checkpoint on the host's local disk. The host holds an
+exclusive operating-system lock on an empty `login.json.lock` file. Leave the
+file in place. Normal shutdown and process death both release the lock, so
+a replacement host can reopen the board without deleting anything.
+
+Older hosts created a **directory** at that path. If you see a legacy lock
+error, first confirm the old host has stopped. Only then remove the empty
+directory. To downgrade, stop all hosts before removing the empty lock file
+so the older host can create its directory. Never remove a live host's lock.
 
 ## Development checks
 

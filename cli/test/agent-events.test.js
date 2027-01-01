@@ -134,7 +134,12 @@ test("two agent list launches wait for the installed writer-lock winner", { time
   fs.writeFileSync(path.join(state, "local.json"), '{"enabled":true}');
   // Let the daemon own the ephemeral bind, without a close/rebind race.
   const registration = path.join(state, "local.json");
+  // Hold the shared read lock that a competing SQLite opener briefly takes.
+  // This makes the collision deterministic without timing the two children.
+  const { DatabaseSync } = await import("node:sqlite");
+  const reader = new DatabaseSync(path.join(state, "local-writer.sqlite"));
   try {
+    reader.exec("BEGIN; SELECT count(*) FROM sqlite_schema");
     // The CLI starts a detached grandchild. Wait for the CLI's exit, not EOF
     // on a pipe that a Windows descendant could keep open until home cleanup.
     // Race startup, not hook installation. Hold the actual SQLite writer
@@ -151,11 +156,12 @@ test("two agent list launches wait for the installed writer-lock winner", { time
         const exec = proto.exec;
         const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
         proto.exec = function(sql) {
-          if (sql !== "BEGIN EXCLUSIVE") return exec.call(this, sql);
+          if (sql !== "BEGIN EXCLUSIVE" && sql !== "BEGIN IMMEDIATE") return exec.call(this, sql);
           try { exec.call(this, sql); } catch (err) {
             if (err.errcode === 5) fs.writeFileSync(lost, String(process.pid));
             throw err;
           }
+          fs.writeFileSync(require("node:path").join(__dirname, "won-lock"), String(process.pid));
           const limit = Date.now() + 5000;
           while (!fs.existsSync(lost) && Date.now() < limit) sleep(20);
           sleep(2500);
@@ -182,9 +188,14 @@ test("two agent list launches wait for the installed writer-lock winner", { time
     // when the other CLI failed early.
     const runs = await Promise.allSettled([launch(1), launch(2)]);
     assert.ok(fs.existsSync(lost), "expected one launcher to lose the writer lock");
+    const won = path.join(home, "won-lock");
+    assert.ok(fs.existsSync(won), "neither daemon acquired the writer lock");
+    const local = JSON.parse(fs.readFileSync(registration, "utf8"));
+    assert.equal(local.pid, Number(fs.readFileSync(won, "utf8")), "writer did not publish its listener");
     for (const run of runs) if (run.status === "rejected") throw run.reason;
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).type, "module");
-    const local = JSON.parse(fs.readFileSync(registration, "utf8"));
+    reader.exec("ROLLBACK");
+    assert.throws(() => reader.exec("BEGIN EXCLUSIVE"), { errcode: 5 }, "a second writer must still be excluded");
     const { port } = local;
     assert.ok(Number.isInteger(port) && port > 0 && port !== 47817);
     const memory = await fetch("http://127.0.0.1:" + port + "/search?query=fixture", {
@@ -193,6 +204,7 @@ test("two agent list launches wait for the installed writer-lock winner", { time
     assert.equal(memory.status, 200, "observer overrides must not switch an offline daemon to cloud");
     await memory.text();
   } finally {
+    reader.close();
     let port;
     try { ({ port } = JSON.parse(fs.readFileSync(registration, "utf8"))); } catch { /* startup failed */ }
     fs.rmSync(registration, { force: true });

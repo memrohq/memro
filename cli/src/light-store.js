@@ -154,7 +154,10 @@ export function acquireWriter(dir) {
   const { DatabaseSync } = require("node:sqlite");
   const db = new DatabaseSync(file);
   try {
-    db.exec("BEGIN EXCLUSIVE");
+    // The companion database is never written. Reserve its sole writer
+    // slot without upgrading to EXCLUSIVE: two simultaneous openers can
+    // each hold a shared lock and both fail that upgrade with SQLITE_BUSY.
+    db.exec("BEGIN IMMEDIATE");
     return () => db.close();
   } catch (cause) {
     db.close();

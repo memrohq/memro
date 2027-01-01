@@ -143,11 +143,15 @@ export async function liveCallers(active, session, {top, repo, files}) {
   const { usedInTree } = await import("./symbol-uses.js");
   const deadline = Date.now() + 60;
   const root = fs.realpathSync(top);
-  const known = new Map();
-  function safe(file) {
-    if (known.has(file)) return known.get(file);
-    if (known.size >= 80 || Date.now() >= deadline || !file || file.length > 1024 || /[:\\\x00-\x1f]/.test(file) ||
+  // An optional index lookup must not spend the 80 direct path probes
+  // shared by the current edit and the session's other held files.
+  const known = new Map(), forwarded = new Map();
+  const forwardTree = { has: file => !!safe(file, forwarded, 32) };
+  function safe(file, cache = known, limit = 80) {
+    if (cache.has(file)) return cache.get(file);
+    if (cache.size >= limit || Date.now() >= deadline || !file || file.length > 1024 || /[:\\\x00-\x1f]/.test(file) ||
         file.split("/").some(p => !p || p === ".." || p === "." || p.startsWith("."))) return false;
+    cache.set(file, false); // count rejected links too
     let full = root;
     try {
       for (const part of file.split("/")) {
@@ -156,28 +160,42 @@ export async function liveCallers(active, session, {top, repo, files}) {
       }
       if (!fs.statSync(full).isFile()) full = false;
     } catch { full = false; }
-    known.set(file,full);
+    cache.set(file,full);
     return full;
   }
+  function readSource(file) {
+    if (!safe(file) || Date.now() >= deadline) return;
+    let fd, source;
+    try {
+      fd = fs.openSync(safe(file), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 65536) return;
+      const data = Buffer.alloc(stat.size);
+      if (fs.readSync(fd,data,0,stat.size,0) === stat.size) source = data.toString("utf8");
+    } catch { /* a caller may move during an edit */ }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+    return source;
+  }
+  const modules = new Map();
   let scanned = 0;
   const targets = new Set([...files,...(held.get(session) || [])]);
   for (const file of targets) {
     if (scanned >= 8 || self.uses.length >= 200 || Date.now() >= deadline) break;
     if (!/\.(?:[cm]?[jt]sx?|pyi?)$/i.test(file) || !safe(file)) continue;
-    let fd, source;
-    try {
-      fd = fs.openSync(safe(file), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || stat.size > 65536) continue;
-      const data = Buffer.alloc(stat.size);
-      if (fs.readSync(fd,data,0,stat.size,0) === stat.size) source = data.toString("utf8");
-    } catch { /* a caller may move during an edit */ }
-    finally { if (fd !== undefined) fs.closeSync(fd); }
+    const source = readSource(file);
     if (!source || source.includes("\0")) continue;
     scanned++;
     try {
-      const rows = await usedInTree({ files:[{file,patch:null}], tree:{has:name=>!!safe(name)},
-        read:async()=>new Map([[file,source]]), parsers:symbolParsers, deadline });
+      const rows = await usedInTree({ files:[{file,patch:null}], tree:{has:name=>!!safe(name)}, forwardTree,
+        read:async paths => {
+          const result = new Map([[file, source]]);
+          for (const name of paths) {
+            if (name === file) continue;
+            if (modules.size < 8 && !modules.has(name)) modules.set(name, readSource(name));
+            result.set(name, modules.get(name));
+          }
+          return result;
+        }, parsers:symbolParsers, deadline });
       for (const r of rows) {
         if (r.defined_in) self.uses.push([r.name,r.defined_in,r.kind,r.file]);
         if (self.uses.length >= 200) break;

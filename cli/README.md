@@ -4,6 +4,24 @@ Rules your AI coding agents follow, and [Memro](https://memro.co) memory, with o
 
 > ★ If Memro helps your agents, [star it on GitHub](https://github.com/memrohq/memro). Stars are how developers like you find us, and how we find the people we build with.
 
+## Try your first memory
+
+Connect Codex or Claude Code on this computer with one command. If both
+are installed, pick one when prompted.
+
+```sh
+npx --yes memro-cli@latest quickstart
+```
+
+To skip the picker, append `codex` or `claude`. Quickstart configures that
+tool across projects. It saves a sample in a temporary workspace, recalls
+it in a fresh memory session and deletes the workspace. No account or model
+download is needed. Your own memories stay separate.
+
+Open or restart the tool and tell it a real project decision to remember.
+In Codex, approve Memro once in `/hooks` to enable coordination.
+Use `memro connect` for other tools, a shared account or project-only setup.
+
 ## Run locally without an account
 
 On first use, run `npx memro-cli connect`, choose **Quick start on this
@@ -215,13 +233,6 @@ The CLI asks before downloading. Use `--yes` for unattended setup. Existing
 and new notes are indexed in the background. Keyword search remains usable
 while the model loads or when a search times out. Each model and revision
 keeps its own vectors, including when dimensions match.
-
-After upgrading, run `memro doctor` and restart your connected tools so they
-load the updated local MCP launcher. If an older offline coordinator is still
-running, wait for your agents to finish, then run `memro local off`,
-`memro local on` and `memro doctor` in order. Use `memro recall` to check a
-known memory. If you disabled automatic hook updates, repeat your offline
-setup with the updated CLI first.
 
 Offline memories can contain up to 10,000 Unicode characters. Split longer
 entries before saving. If a save cannot be confirmed, check `memro recall`
@@ -669,6 +680,22 @@ npx memro-cli status [--project]
 npx memro-cli doctor [--client ...]
 npx memro-cli disconnect [--project] [--client ...]
 ```
+
+### Updating Memro
+
+Run `memro update` to install the latest stable global CLI and upgrade existing
+hooks. If your CLI predates this command or you only use npx, start with
+`npx memro-cli@latest update`. You stay connected and keep your settings.
+
+- `memro --version` or `memro -v` shows the running CLI, installed hooks,
+  last reported coordinator build and cached npm release. It works offline.
+- `memro update --check` asks npm for the latest release without installing it.
+- In offline mode, add `--yes` to either update command to allow npm access.
+
+Automatic hook updates respect your opt-out and preserve newer releases and
+same-version patches. The coordinator reloads when idle. If Memro warns about
+an older coordinator, wait until agents finish, then run `memro local off`,
+`memro local on` and `memro doctor`. Restart open tools to load a new MCP launcher.
 
 ### Checking a setup
 

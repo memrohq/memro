@@ -8,31 +8,60 @@ priv struct ContextNote { text: str, tag: str, project: str }
 @derive(std.Json)
 priv struct ContextRequest { query: str, project: str, audience: str, notes: Vec<ContextNote> }
 
-priv fn context_tokens(text: str) -> Set<str> {
-    let items: Set<str> = Set.new()
+priv fn context_words(text: str) -> Vec<str> {
+    let items: Vec<str> = []
     let word = ""
     for c in text.chars() {
         if std.text.is_alphanumeric(c) { std.text.push_char(mut word,std.text.lower_char(c)) }
         else if c == 39 || c == 8217 { continue }
         else if !word.is_empty() {
-            let _ = items.insert(word.clone())
+            items.push(word.clone())
             word = ""
         }
     }
-    if !word.is_empty() { let _ = items.insert(move word) }
+    if !word.is_empty() { items.push(move word) }
     items
+}
+
+priv fn context_tokens(text: str) -> Set<str> {
+    let items: Set<str> = Set.new()
+    for word in context_words(text) { let _ = items.insert(word.clone()) }
+    items
+}
+
+priv fn context_subject(word: str, counted: bool) -> str {
+    if counted && word == "clips" { return "videos" }
+    word.clone()
+}
+
+priv fn context_number(word: str) -> bool {
+    for c in word.chars() { if c < 48 || c > 57 { return false } }
+    !word.is_empty()
 }
 
 priv fn plan_context(req: ContextRequest) -> Vec<str> {
     let filler = context_tokens("a an the and or in on of to by for from with about can we i me my our please do does you how when where what why is are it this that build make create add show tell use")
     let negative = context_tokens("never not no dont without skip exclude avoid")
-    let words = context_tokens(req.query)
-    let negated = false
-    let wanted: Vec<str> = []
-    for word in words.items_view() {
-        if negative.contains(word) { negated = true }
-        else if !filler.contains(word) { wanted.push(word.clone()) }
+    let words = context_words(req.query)
+    let negatives = 0u64
+    let cut = words.len()
+    let counted = false
+    for i in 0..words.len() {
+        let word = words[i]
+        if negative.contains(word) { negatives += 1 }
+        if word == "without" { cut = i }
+        // Only plural batches such as "500 promo clips", never "clip-path #500".
+        if i < cut && (word == "clips" || word == "videos") &&
+            ((i >= 1 && context_number(words[i-1])) || (i >= 2 && context_number(words[i-2]))) { counted = true }
     }
+    let wanted: Set<str> = Set.new()
+    for i in 0..cut {
+        let word = words[i]
+        if !negative.contains(word) && !filler.contains(word) { let _ = wanted.insert(context_subject(word,counted)) }
+    }
+    let required = if wanted.len() >= 5 { 3u64 } else if wanted.len() >= 2 { 2u64 } else { 1u64 }
+    // Only an explicit prerequisite can qualify for a "without" request.
+    let prerequisite = negatives == 1 && cut > 0 && cut + 2 < words.len() && words[cut+1].ends_with("ing") && wanted.len() >= 2
     let seen: Set<str> = Set.new()
     let reasons: Vec<str> = []
     for n in req.notes {
@@ -41,12 +70,29 @@ priv fn plan_context(req: ContextRequest) -> Vec<str> {
         else if n.tag == "constraint" { reasons.push("shadow") }
         else if n.tag != "fact" && n.tag != "private" && n.tag != "public" { reasons.push("untrusted") }
         else if req.audience != "private" && (req.audience != "public" || n.tag != "public") { reasons.push("audience") }
-        else if negated { reasons.push("negated") }
+        else if negatives > 0 && !prerequisite { reasons.push("negated") }
         else {
-            let terms = context_tokens(n.text)
+            let body = context_words(n.text)
+            let end = body.len()
+            if prerequisite {
+                let tail = words.len() - cut
+                if end <= tail { reasons.push("negated"); continue }
+                end -= tail
+                let compatible = body[end] == "before"
+                for i in 1..tail { if body[end+i] != words[cut+i] { compatible = false } }
+                for word in body { if negative.contains(word) { compatible = false } }
+                for i in 0..end { if body[i] == words[cut+1] { compatible = false } }
+                if !compatible { reasons.push("negated"); continue }
+            }
+            let terms: Set<str> = Set.new()
+            for i in 0..end { let _ = terms.insert(context_subject(body[i],counted)) }
             let matches = 0u64
-            for w in wanted { if terms.contains(w) { matches += 1 } }
-            if matches == 0 || (wanted.len() > 1 && matches < 2) { reasons.push("unrelated") }
+            let missing_number = false
+            for w in wanted.items_view() {
+                if terms.contains(w) { matches += 1 }
+                else if context_number(w) { missing_number = true }
+            }
+            if missing_number || matches < required { reasons.push(if prerequisite { "negated" } else { "unrelated" }) }
             else if seen.contains(n.text) { reasons.push("duplicate") }
             else {
                 let _ = seen.insert(n.text.clone())
@@ -145,10 +191,21 @@ priv fn context_rows(rows: Vec<Map<str,std.json.Value>>, policy: ContextPolicy) 
         if label != "public" && (policy.audience != "private" || (label != "private" && label != "fact")) { continue }
         let plain = true
         for key in row.keys_view() {
-            if key != "id" && key != "content" && key != "memory_type" && key != "project_id" &&
+            if key != "id" && key != "save_id" && key != "content" && key != "memory_type" && key != "project_id" &&
                 key != "saved_by" && key != "saved_via" && key != "session_id" && key != "created_at" { plain = false; break }
         }
-        if plain && (row.get("content") ?? .Null).as_str().is_some() { permitted.push(row.clone()) }
+        if !plain { continue }
+        // A local retry key is neither an audience label nor search content.
+        if row.contains("save_id") {
+            let key = field(row,"save_id")
+            let uuid = std.Uuid.parse(key) ?? continue
+            if uuid.text() != key { continue }
+        }
+        if (row.get("content") ?? .Null).as_str().is_some() {
+            let note = row.clone()
+            let _ = note.remove("save_id")
+            permitted.push(move note)
+        }
     }
     permitted
 }
@@ -174,16 +231,17 @@ priv fn context_search(mem: Memory, dir: str, args: Map<str,std.json.Value>, now
 test "disallowed data does not enter the context index" {
     let labels: Map<str,std.json.Value> = Map.new()
     let rows: Vec<Map<str,std.json.Value>> = []
-    for key in ["allowed","private","team_id","tenant_id","agent_id","sensitivity","other"] {
+    for key in ["allowed","private","team_id","tenant_id","agent_id","sensitivity","other","save_id"] {
         let row: Map<str,std.json.Value> = Map.new()
         row.insert("id",string(key))
         row.insert("project_id",string(if key == "other" { "other" } else { "shop" }))
         row.insert("content",string(if key == "allowed" { "visible" } else { "canary" }))
+        if key == "allowed" { row.insert("save_id",string("73c98db3-93c7-4d44-a52f-39f1223dc226")) }
         if key != "allowed" && key != "private" && key != "other" { row.insert(key.clone(),string("external")) }
         labels.insert(key.clone(),string(if key == "private" { "private" } else { "public" }))
         rows.push(move row)
     }
     let permitted = context_rows(rows,ContextPolicy { project:"shop",audience:"public",labels })
     let ix = index_notes(permitted)
-    assert permitted.len() == 1 && ix.heads.contains("visible") && !ix.heads.contains("canary")
+    assert permitted.len() == 1 && !permitted[0].contains("save_id") && ix.heads.contains("visible") && !ix.heads.contains("canary")
 }

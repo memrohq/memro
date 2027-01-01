@@ -8,8 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import "../test-support/workspace-env.js";
-import { isolateGit } from "../test-support/git-env.js";
-import { execFileSync } from "../src/child.js";
+import { fixtureGit, isolateGit } from "../test-support/git-env.js";
 import { installHookFiles } from "../src/clients.js";
 import { projectSymbols, symbolStatus } from "../src/symbol-status.js";
 import { renderAgents } from "../src/board.js";
@@ -36,7 +35,7 @@ function fixture(t) {
 // The worker can miss its scan budget under load. The next prompt retries
 // after the worker's lock expires. Always close the watcher on test timeout.
 async function waitForSymbols(opts, home, prompt, signal) {
-  const directory = path.join(home, ".memro", "symbols", "status-v10");
+  const directory = path.join(home, ".memro", "symbols", "status-v11");
   fs.mkdirSync(directory, { recursive: true });
   const lock = path.join(directory, opts.mergeBase + "-" + opts.head + ".json.lock");
   while (!signal.aborted) {
@@ -116,7 +115,7 @@ test("a stalled worker never holds a hook open, coalesces concurrent misses and 
   // hook does not wait for it, independent of filesystem latency on CI.
   assert.deepEqual(symbolStatus(opts), {});
   assert.equal(starts, 1);
-  const lock = path.join(home, ".memro", "symbols", "status-v10", opts.mergeBase + "-" + opts.head + ".json.lock");
+  const lock = path.join(home, ".memro", "symbols", "status-v11", opts.mergeBase + "-" + opts.head + ".json.lock");
   const created = fs.statSync(lock).mtimeMs;
   let now = created + 29_999;
   t.mock.method(Date, "now", () => now);
@@ -176,9 +175,10 @@ test("installed worker follows the tracked base, then all eight adapters publish
   const installed = await import(pathToFileURL(path.join(hooks, "memro-hook.mjs")).href);
   const cwd = path.join(home, "repo");
   fs.mkdirSync(cwd);
-  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env }, timeout: 5000 }).trim();
+  const git = fixtureGit(cwd);
   const commit = name => { git("add", "-A"); git("commit", "-qm", name); return git("rev-parse", "HEAD"); };
   git("init", "-q", "-b", "main");
+  assert.equal(git("config", "--global", "user.name"), "memro-test");
   git("commit", "-qm", "initial", "--allow-empty");
   git("switch", "-qc", "parent");
   fs.writeFileSync(path.join(cwd, "auth.ts"), "export function login() { return true; }\n");

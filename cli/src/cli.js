@@ -50,6 +50,8 @@ const SSH_SESSION = () => path.join(memroHome(), ".memro", "ssh-session.json");
 const HELP = `memro-cli — connect your AI tools to Memro memory
 
 Usage
+  memro quickstart [codex|claude]
+                             Connect one tool locally and see a memory recalled in a new session
   npx memro-cli init         Keep this repo's rules in .memro/rules.md, no account:
                              add the hooks that save the rules you state, show them
                              to every agent and warn when an edit breaks one
@@ -73,6 +75,8 @@ Usage
   memro share --team <id> --project <id> | --topic <name> | --all
                              Preview personal memories, then confirm or undo a batch
   npx memro-cli status       Show the connected account and configured tools
+  memro --version            Show CLI, hooks, coordinator and last known npm release
+  memro update [--check]     Update the global CLI and existing hooks, or just check npm
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
                              whether the Memro server accepts it
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
@@ -1081,7 +1085,7 @@ function setupBoardCommand(c, scope, cwd, warn) {
 function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, hooked = new Set(), warn = ui.warn }) {
   const width = Math.max(0, ...targets.map((c) => c.name.length)) + 2;
   let ok = 0;
-  const stdio = opts.memory && installLocalMCP();
+  const stdio = opts.memory && installLocalMCP({ preserveBuild: opts.quickstart });
   for (const c of targets) {
     try {
       const existing = opts.memory || preserveRemote ? readServer(c.file(scope, cwd)) : null;
@@ -1091,7 +1095,7 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
       }
       const register = opts.hooks && HOOK_TARGETS[c.id] && !(opts.hookMode === "messages" && c.id === "windsurf");
       if (register) {
-        installHooks({ scope, cwd, tool: c.id, mode: opts.hookMode });
+        installHooks({ scope, cwd, tool: c.id, mode: opts.hookMode, preserveBuild: opts.quickstart });
         const health = checkHooks({ scope, cwd, tool: c.id });
         if (health.configured) hooked.add(c.id);
         else {
@@ -2674,7 +2678,40 @@ async function local(opts) {
 const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents", "machines", "conflicts", "timeline", "summary",
   "remember", "recall", "send", "note", "plan", "release", "rules", "land"]);
 
+async function quickstart(args) {
+  const { chooseTool, demonstrateMemory } = await import("./quickstart.js");
+  const tool = await chooseTool(args);
+  if (!tool) return;
+  const file = tool.file("user", process.cwd());
+  const saved = readCredentials(CREDENTIALS(), false);
+  const server = readServer(file);
+  if (hasAccountKey({}, saved) || saved?.local_stack || (server && !server.offline) ||
+      (fs.existsSync(CREDENTIALS()) && saved?.mode !== "local")) {
+    throw Error("Quickstart needs a local profile. Your current connection is unchanged. Run memro demo to try a temporary memory.");
+  }
+  ui.intro("Memro", "Local setup · " + tool.name);
+  const hooked = new Set();
+  if (saved?.mode === "local" && server?.offline) {
+    ui.ok(tool.name, "Local memory is already configured");
+    if (checkHooks({ tool: tool.id }).configured) hooked.add(tool.id);
+  } else {
+    const opts = { quickstart: true, memory: true, instructions: true, hooks: readLocal().enabled !== false };
+    const ok = installLocalTools(opts, { targets: [tool], scope: "user", cwd: process.cwd(), hooked });
+    if (!ok || !readServer(file)?.offline) throw Error("Could not configure " + tool.name + ". Run memro doctor for details.");
+    if (!saved) saveCredentials({ mode: "local" });
+    if (opts.hooks) enableLocalCoordination();
+  }
+  demonstrateMemory(readServer(file)?.profile);
+  ui.outro("Open or restart " + tool.name + " to load Memro.", ...codexHooksNote(hooked));
+}
+
 export async function main(argv) {
+  if (argv[0] === "quickstart") return quickstart(argv.slice(1));
+  // Don't refresh hooks, open the keychain or check the network on a version query.
+  if (["--version", "-v", "update"].includes(argv[0])) {
+    const { updateCommand } = await import("./update.js");
+    return updateCommand(argv, cliVersion());
+  }
   if (argv[0] === "duplicates") return (await import("./duplicates.js")).duplicates(argv.slice(1));
   const opts = parseArgs(argv);
   if (opts.command === "embeddings" && (["status", "rebuild"].includes(opts.args[0]) ||

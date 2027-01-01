@@ -43,17 +43,25 @@ func local(home string) (coordinator, error) {
 // Prove possession of the local key before sending it. Use the SAME socket
 // so port reuse between the proof and the request cannot redirect the key.
 func (c coordinator) call(op string, payload any, result any) error {
+	return c.callUntil(op, payload, result, time.Time{})
+}
+
+func (c coordinator) callUntil(op string, payload any, result any, deadline time.Time) error {
 	switch op {
 	case "active", "claim", "release":
 	default:
 		return unavailable
 	}
-	conn, err := net.DialTimeout("tcp4", c.addr, time.Second)
+	dialer := net.Dialer{Timeout: time.Second, Deadline: deadline}
+	conn, err := dialer.Dial("tcp4", c.addr)
 	if err != nil {
 		return unavailable
 	}
 	defer conn.Close()
-	if conn.SetDeadline(time.Now().Add(3*time.Second)) != nil {
+	if limit := time.Now().Add(3 * time.Second); deadline.IsZero() || limit.Before(deadline) {
+		deadline = limit
+	}
+	if conn.SetDeadline(deadline) != nil {
 		return unavailable
 	}
 	reader := bufio.NewReader(conn)
@@ -119,8 +127,11 @@ type lease struct {
 }
 
 func (c coordinator) active() ([]lease, error) {
+	return c.activeUntil(time.Time{})
+}
+func (c coordinator) activeUntil(deadline time.Time) ([]lease, error) {
 	var snapshot struct{ Claims []lease }
-	if c.call("active", nil, &snapshot) != nil || snapshot.Claims == nil {
+	if c.callUntil("active", nil, &snapshot, deadline) != nil || snapshot.Claims == nil {
 		return nil, unavailable
 	}
 	return snapshot.Claims, nil

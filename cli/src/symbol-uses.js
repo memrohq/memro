@@ -25,11 +25,11 @@ function addedLines(patch) {
 function imports(t, lang, changed, emit, deadline) {
   const { v, line, end, statement } = t;
   const bindings = new Map(), skip = new Set();
-  const bind = (at, name, local, spec, namespace = false, moduleAt = at) => {
+  const bind = (at, name, local, spec, namespace = false, moduleAt = at, named = false) => {
     if (!name || !spec) return;
-    if (local) bindings.set(local, { name, spec, namespace });
-    if (changed.has(line[at])) emit(at, name, "import", spec);
-    else if (changed.has(line[moduleAt])) emit(moduleAt, name, "import", spec);
+    if (local) bindings.set(local, { name, spec, namespace, named });
+    if (changed.has(line[at])) emit(at, name, "import", spec, "", named);
+    else if (changed.has(line[moduleAt])) emit(moduleAt, name, "import", spec, "", named);
   };
   for (let i = 0; i < v.length; i++) {
     if (Date.now() >= deadline) throw new Error("import budget");
@@ -82,11 +82,13 @@ function imports(t, lang, changed, emit, deadline) {
       if (source >= limit) continue;
       const spec = v[source].slice(1, -1);
       if (source === i + 1) bind(source, path.basename(spec), "", spec, true);
+      let named = false;
       for (let j = i + 1; j < source; j++) {
+        if (v[j] === "{") named = true;
         if (v[j] === "*") { bind(j, v[j + 2], v[j + 2], spec, true, source); j += 2; continue; }
         if (!id(v[j]) || ["type", "from", "as"].includes(v[j])) continue;
         const alias = v[j + 1] === "as" ? v[j + 2] : "";
-        bind(j, v[j], alias || v[j], spec, false, source);
+        bind(j, v[j], alias || v[j], spec, false, source, named);
         if (alias) j += 2;
       }
     }
@@ -175,13 +177,15 @@ export function references(t, lang, file, patch, deadline) {
   }
   if (!changed.size) return [];
   const rows = new Map();
-  function emit(at, name, kind, spec = "", owner = "") {
+  function emit(at, name, kind, spec = "", owner = "", named = false) {
     if (t.roles && kind !== "import") {
       kind = t.roles.get(line[at] + ":" + t.col[at]);
       if (!kind) return;
     }
-    const row = { file, name, kind, line: line[at] + 1, spec, lang, owner };
-    rows.set(JSON.stringify([row.line, name, kind, spec, owner]), row);
+    const row = { file, name, kind, line: line[at] + 1, spec, lang, owner, named };
+    // A default binding and a named alias can share a line and spelling
+    // but only the named binding follows a re-export.
+    rows.set(JSON.stringify([row.line, name, kind, spec, owner, named]), row);
   }
   const { bindings, skip } = imports(t, lang, changed, emit, deadline);
   const local = locals(t, lang, skip, bindings, deadline);
@@ -239,7 +243,7 @@ export function references(t, lang, file, patch, deadline) {
       (close+1 === v.length || [";", "}"].includes(v[close+1]) || line[close+1] > line[close]);
     const kind = call ? ((discarded || conditional) && !consumed && process.env.MEMRO_FAST_CONFLICTS === "1" ? "statement" : "call") : type ? "type" : member ? "field" : "reference";
     const owner = member && binding && !binding.namespace ? binding.name : "";
-    emit(i, !member && binding ? binding.name : name, kind, binding?.spec, owner);
+    emit(i, !member && binding ? binding.name : name, kind, binding?.spec, owner, !member && binding?.named);
   }
   return [...rows.values()];
 }
@@ -254,6 +258,36 @@ function jsFile(tree, file, spec) {
   if (/\.[cm]?jsx?$/.test(root)) candidates.push(root.replace(/j(sx?)$/, "t$1"));
   for (const base of [root, path.join(root, "index")]) for (const ext of exts) candidates.push(base + ext);
   return firstFile(tree, candidates);
+}
+
+// Follow one explicit named edge. Never guess through export *, default
+// bindings, or names with more than one source. No recursive graph walk.
+async function forwarding(refs, tree, sources, read, parsers, deadline) {
+  const index = new Map();
+  const parser = parsers.find(p => p.forwards);
+  const candidates = new Set();
+  for (const ref of refs) {
+    if (ref.lang !== "js" || !ref.spec) continue;
+    ref.direct = jsFile(tree, ref.file, ref.spec);
+    if (ref.named && ref.direct && candidates.size < 32 && parser?.matches(ref.direct)) candidates.add(ref.direct);
+  }
+  if (!candidates.size) return index;
+  const missing = [...candidates].filter(file => !sources.has(file));
+  const extra = missing.length ? await read(missing).catch(err => {
+    if (err.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw err;
+    return new Map();
+  }) : new Map();
+  for (const file of candidates) {
+    const source = sources.get(file) ?? extra.get(file);
+    if (!source || source.includes("\0") || !source.includes("export")) continue;
+    if (Date.now() >= deadline) break;
+    try { index.set(file, parser.forwards(source, deadline)); }
+    catch (err) {
+      if (Date.now() < deadline) throw err;
+      break; // The live hook can still use previously resolved direct calls.
+    }
+  }
+  return index;
 }
 
 function pyFile(tree, file, spec, name) {
@@ -285,7 +319,7 @@ function packageDir(tree, sources, file, spec) {
 
 // Never consult the working tree. Resolution uses the same pinned tree and
 // object reader as the changed files, including the nearest Go module.
-export async function usedInTree({ files, tree, read, parsers, deadline }) {
+export async function usedInTree({ files, tree, forwardTree = tree, read, parsers, deadline }) {
   const inputs = new Set();
   for (const { file } of files) {
     if (!tree.has(file) || !parsers.some(p => p.uses && p.matches(file))) continue;
@@ -340,14 +374,22 @@ export async function usedInTree({ files, tree, read, parsers, deadline }) {
       }
     }
   }
+  const forwards = await forwarding(refs, tree, sources, read, parsers, deadline);
   const rows = [];
-  for (const { file, line, name, kind, lang, spec, dir, owner } of refs) {
+  for (const ref of refs) {
+    const { file, line, kind, lang, spec, dir, owner } = ref;
+    let name = ref.name;
     let target;
     if (lang === "go") {
       const key = owner && (kind === "call" || kind === "statement") ? owner + "." + name : owner || name;
       target = packages.get(dir)?.get(key);
     }
-    else if (spec && lang === "js") target = jsFile(tree, file, spec);
+    else if (spec && lang === "js") {
+      target = ref.direct;
+      const edge = ref.named && forwards.get(target)?.get(name);
+      const origin = edge && jsFile(forwardTree, target, edge.spec);
+      if (origin && origin !== target) { target = origin; name = edge.name; }
+    }
     else if (spec && lang === "py") target = pyFile(tree, file, spec, owner || name);
     if (target !== file) rows.push({ file, line, name, kind, ...(target && { defined_in: target }) });
   }

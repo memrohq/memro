@@ -165,7 +165,7 @@ priv fn offline() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, Listene
     let local = std.path.join(dir, "local.json")
     let lock = std.sys.Fs.try_lock_path(local)? ?? return 3
     defer { std.sys.Fs.Lock.release(move lock) }
-    // Both engines hold an exclusive transaction on the same companion
+    // Both engines reserve the sole writer slot on the same companion
     // database for their entire lifetime, independent of the HTTP port.
     let writer = bsqlite.Database.open_rw(std.path.join(dir,"local-writer.sqlite")) ?? return 3
     defer bsqlite.Database.close(move writer)

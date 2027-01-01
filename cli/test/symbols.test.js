@@ -8,8 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { installHookFiles } from "../src/clients.js";
-import { execFileSync } from "../src/child.js";
-import { isolateGit } from "../test-support/git-env.js";
+import { fixtureGit, isolateGit } from "../test-support/git-env.js";
 import { changedSymbols, symbolsInFile } from "../src/symbols.js";
 
 const fixtures = {
@@ -163,7 +162,7 @@ test("real merge-base diff excludes upstream and working edits, caches by both c
   isolateGit(root);
   const cwd = path.join(root, "shared repo");
   fs.mkdirSync(cwd);
-  const git = (...args) => execFileSync("git", args, { cwd, env: { ...process.env }, encoding: "utf8", timeout: 5000 }).trim();
+  const git = fixtureGit(cwd);
   const write = (file, source) => fs.writeFileSync(path.join(cwd, file), source);
   const commit = message => { git("add", "-A"); git("commit", "-qm", message); return git("rev-parse", "HEAD"); };
   git("init", "-q", "-b", "main");

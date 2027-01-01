@@ -78,7 +78,18 @@ test("live caller cases compare Node and standalone Blood, including untouched l
   const caller = card("b");
   let tp=0,fp=0,fn=0;
   const js = "import {price as cost} from './rates.js';\n";
+  fs.writeFileSync(path.join(top,"index.js"), [
+    "export { price as total } from './rates.js';",
+    "export { price as other } from './other.js';",
+    "// export { price as comment } from './rates.js';",
+    "export * from './rates.js';",
+  ].join("\n"));
   const cases = [
+    ["forward", "import {total as quote} from './index.js';\nquote(2);",true],
+    ["different forward", "import {other} from './index.js';\nother(2);",false],
+    ["commented forward", "import {comment} from './index.js';\ncomment(2);",false],
+    ["wildcard", "import {price} from './index.js';\nprice(2);",false],
+    ["default binding", "import total from './index.js';\ntotal(2);",false],
     ["alias", js+"const total = cost(2);",true],
     ["held", js+"cost(3);",true],
     ["py", "from rates import price as cost\ntotal = cost(2)",true],
@@ -117,8 +128,8 @@ test("live caller cases compare Node and standalone Blood, including untouched l
     if (binary) assert.deepEqual(JSON.parse(execFileSync(binary,[],{
       input:JSON.stringify(cards),encoding:"utf8",timeout:5000})),result,label);
   }
-  assert.deepEqual({tp,fp,fn},{tp:4,fp:0,fn:0});
-  t.diagnostic("Live caller fixtures: 4 true positives, 9 true negatives, 0 false positives, 0 misses");
+  assert.deepEqual({tp,fp,fn},{tp:5,fp:0,fn:0});
+  t.diagnostic("Live caller fixtures: 5 true positives, 13 true negatives, 0 false positives, 0 misses");
 });
 
 test("live callers skip symlinks, oversized files and parent traversal", async t => {
@@ -198,4 +209,52 @@ test("canonical edit paths follow the checkout alias used for a lease", async t 
   execFileSync("git",["init","-q",root]);
   fs.symlinkSync(root,alias,process.platform==="win32"?"junction":"dir");
   assert.deepEqual(callerLocation(["pay.js"],alias).files,["pay.js"]);
+});
+
+test("live forwarding stays bounded and preserves direct callers", async t => {
+  const { liveCallers } = await import("../src/symbol-conflicts.js");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), "caller-exports-"));
+  t.after(() => fs.rmSync(top, { recursive: true, force: true, maxRetries: 5 }));
+  const write = (name, text) => fs.writeFileSync(path.join(top, name), text);
+  const a = card("a", [{ ...changed, changes: ["parameters"] }]);
+  const claims = [a, card("b"), { session_id: "a", resource: "demo/rates.js" }];
+  const run = async () => nodeConflicts(await liveCallers(claims, "b", { top, repo: "demo", files: ["pay.js"] }));
+  const forward = "export { price as quote } from './rates.js';";
+  write("rates.js", "");
+  write("pay.js", "import { quote } from './index.js';\nquote(1);");
+  for (const text of [
+    forward + " ".repeat(65536),
+    forward + "\nexport { price as quote } from './other.js';",
+    "export { price as quote } from './index.js';",
+    "const example = \"export { price as quote } from './rates.js';\";",
+  ]) {
+    write("index.js", text);
+    assert.deepEqual(await run(), []);
+  }
+  const lines = [];
+  for (let i = 0; i < 9; i++) {
+    write("m" + i + ".js", i === 8 ? forward : "");
+    lines.push("import { quote as q" + i + " } from './m" + i + ".js';", "q" + i + "(2);");
+  }
+  write("pay.js", lines.join("\n"));
+  assert.deepEqual(await run(), [], "the ninth forwarding module is outside the live read budget");
+  write("pay.js", lines.join("\n") + "\nimport { price } from './rates.js';\nprice(2);");
+  assert.deepEqual(await run(), high, "direct calls still resolve after the forwarding budget");
+
+  // Six directory-index resolutions take 72 probes in addition to the
+  // direct imports. They must not hide a direct caller in a later file.
+  for (let i = 0; i < 6; i++) {
+    fs.mkdirSync(path.join(top, "o" + i));
+    write("o" + i + "/index.js", "export function price() {}");
+    write("m" + i + ".js", "export { price as quote } from './o" + i + "';");
+  }
+  write("pay.js", lines.slice(0, 12).join("\n"));
+  write("held.js", "import { price } from './rates.js';\nprice(1);");
+  claims.push({session_id:"b", resource:"demo/held.js"});
+  assert.deepEqual(await run(), high, "re-export probes cannot crowd out a later held file");
 });

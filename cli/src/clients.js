@@ -536,7 +536,7 @@ function acquireInstallLock(hooks) {
 }
 
 /** Install only the shared runtime. The stamp is the commit point. */
-export function installHookFiles(hooks, { automatic = false, localMCP = false } = {}) {
+export function installHookFiles(hooks, { automatic = false, localMCP = false, preserveBuild = false } = {}) {
   const entry = path.join(hooks, "memro-hook.mjs");
   if (automatic && !fs.existsSync(entry)) return false;
   const source = hookSource();
@@ -545,7 +545,7 @@ export function installHookFiles(hooks, { automatic = false, localMCP = false } 
     const current = readHookVersion(hooks);
     // Do not overwrite unreadable metadata that could belong to a newer CLI.
     if (current === "unknown" && fs.existsSync(path.join(hooks, "hook-version.json"))) return false;
-    return shouldReplaceHook(current, hook, { allowEqual: !automatic });
+    return shouldReplaceHook(current, hook, { allowEqual: !automatic && (!preserveBuild || current === hook) });
   };
   if (!needsInstall()) return false;
   fs.mkdirSync(hooks, { recursive: true });
@@ -591,10 +591,10 @@ export function autoUpdateHooks() {
 }
 
 /** Copy the hook to ~/.memro/hooks/ and register it for the tool's coordination events. */
-export function installHooks({ scope = "user", cwd = process.cwd(), tool = "claude-code", mode = "both" } = {}) {
+export function installHooks({ scope = "user", cwd = process.cwd(), tool = "claude-code", mode = "both", preserveBuild = false } = {}) {
   const flag = mode === "messages" ? "--messages-only" : mode === "coordination" ? "--no-inbox" : "";
   const t = HOOK_TARGETS[tool];
-  installHookFiles(path.dirname(HOOK_FILE()));
+  installHookFiles(path.dirname(HOOK_FILE()), { preserveBuild });
   const target = hookSettingsFile(scope, cwd, tool);
   if (t.plugin) {
     fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -775,9 +775,9 @@ function stdioEntry(id, stdio) {
 
 // Keep the launcher after the npx cache is evicted. All its dependencies
 // are Node built-ins or already shipped with the installed hooks.
-export function installLocalMCP() {
+export function installLocalMCP({ preserveBuild = false } = {}) {
   const hooks = path.dirname(HOOK_FILE());
-  installHookFiles(hooks, { localMCP: true });
+  installHookFiles(hooks, { localMCP: true, preserveBuild });
   const entry = path.join(hooks, "memro-mcp.mjs");
   if (!lstat(entry)?.isFile()) throw Error("Could not install local MCP. Retry with the latest Memro CLI when hook installation finishes.");
   const dir = nodeDir();

@@ -7,8 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { execFileSync } from "../src/child.js";
-import { isolateGit } from "../test-support/git-env.js";
+import { fixtureGit, isolateGit } from "../test-support/git-env.js";
 import { installHookFiles } from "../src/clients.js";
 import { changedSymbols, usedSymbols } from "../src/symbols.js";
 
@@ -20,7 +19,7 @@ function fixture(t) {
   isolateGit(root);
   const cwd = path.join(root, "my repo");
   fs.mkdirSync(cwd);
-  const git = (...args) => execFileSync("git", args, { cwd, env: { ...process.env }, encoding: "utf8", timeout: 5000 }).trim();
+  const git = fixtureGit(cwd);
   const write = (file, source) => {
     fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
     fs.writeFileSync(path.join(cwd, file), source + "\n");
@@ -66,7 +65,7 @@ test("new calls use unchanged imports, skip shadowed bindings and read only comm
   ]);
   const pinned = { mergeBase, head, budgetMs: 5000 };
   assert.notDeepEqual(await changedSymbols(cwd, pinned), rows);
-  const cache = path.join(root, ".memro", "symbols", "v1", "used-" + mergeBase + "-" + head + ".json");
+  const cache = path.join(root, ".memro", "symbols", "used-v2", "used-" + mergeBase + "-" + head + ".json");
   assert.deepEqual(JSON.parse(fs.readFileSync(cache, "utf8")), rows);
   const warm = performance.now();
   assert.deepEqual(await usedSymbols(path.join(root, "missing"), pinned), rows);
@@ -174,4 +173,37 @@ test("Python resolves relative and repository absolute imports, including aliase
   ]);
   assert.ok(rows.some(r => r.name === "User" && r.kind === "type" && r.defined_in === "pkg/models.py"));
   assert.ok(rows.some(r => r.kind === "import" && r.name === "login" && r.defined_in === "pkg/auth.py"));
+});
+
+test("named re-exports resolve a changed caller against the committed module only", async t => {
+  const { cwd, write, commit } = fixture(t);
+  write("auth/login.ts", "export function login(user: string) { return user; }");
+  write("auth/index.ts", 'export {\n login as signIn,\n} from "./login.js";');
+  write("session.ts", 'import { signIn as check } from "./auth";');
+  const mergeBase = commit("shared API");
+  write("session.ts", 'import { signIn as check } from "./auth";\nconst session = check("alice");');
+  const head = commit("call through index");
+  write("auth/index.ts", 'export { logout as signIn } from "./logout";');
+  assert.deepEqual(await usedSymbols(cwd, { mergeBase, head, budgetMs: 5000 }), [
+    { file: "session.ts", line: 2, name: "login", kind: "call", defined_in: "auth/login.ts" },
+  ]);
+});
+
+test("same-line named and default uses retain both destinations in either order", async t => {
+  const { cwd, write, commit } = fixture(t);
+  write("rates.js", "export function price(n) { return n; }");
+  write("index.js", "export default function quote(n) { return n; }\nexport {price as quote} from './rates.js';");
+  const bindings = "import quote, {quote as namedQuote} from './index.js';\n";
+  write("caller.js", bindings);
+  const mergeBase = commit("import both");
+  for (const line of ["namedQuote(1); quote(2);", "quote(2); namedQuote(1);"]) {
+    await t.test(line, async () => {
+      write("caller.js", bindings + line);
+      const head = commit(line);
+      const rows = await usedSymbols(cwd, { mergeBase, head, budgetMs: 5000 });
+      assert.deepEqual(rows.map(r => [r.name, r.defined_in]).sort(), [
+        ["price", "rates.js"], ["quote", "index.js"],
+      ], line);
+    });
+  }
 });

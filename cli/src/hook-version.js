@@ -15,13 +15,17 @@ export function expectedHookVersion(source = hookSource()) {
   return version + "+" + createHash("sha256").update(source).digest("hex").slice(0, 12);
 }
 
+export function validHookVersion(hook) {
+  return typeof hook === "string" && hook.length <= 100 &&
+    /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?\+[a-f0-9]{12}$/.test(hook);
+}
+
 /** Read only the small install stamp. Never send arbitrary file contents. */
 export function readHookVersion(hooks = path.join(memroHome(), ".memro", "hooks")) {
   try {
     const file = path.join(hooks, "hook-version.json");
     const { hook } = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (typeof hook === "string" && hook.length <= 100 &&
-        /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?\+[a-f0-9]{12}$/.test(hook)) return hook;
+    if (validHookVersion(hook)) return hook;
   } catch { /* older or incomplete installation */ }
   return "unknown";
 }
