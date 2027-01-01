@@ -1,0 +1,31 @@
+# Copyright 2026 Memro (https://memro.co), subal@memro.co
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+name: Personal note gateway
+on:
+  pull_request:
+    paths:
+      - 'blood/gateway/**'
+      - '.github/workflows/local-gateway.yml'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GOWORK: 'off'
+    defaults:
+      run:
+        working-directory: blood/gateway
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: blood/gateway/go.mod
+          cache-dependency-path: blood/gateway/go.sum
+      - run: go mod verify
+      - run: go vet ./...
+      - run: go test -race -count=1 -timeout=60s ./...
