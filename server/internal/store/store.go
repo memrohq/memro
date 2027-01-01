@@ -667,8 +667,12 @@ func (s *Store) SaveSkill(ctx context.Context, m *domain.Memory, name string, li
 		now := time.Now().UTC()
 		m.CreatedAt, m.DocumentDate, m.LastAccessedAt = now, now, now
 		for _, id := range ids {
-			if _, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, m.AgentID, "a newer version of the skill"); err != nil {
+			row, _, err := archiveMemory(ctx, tx, id, m.AgentID, m.TenantID, m.AgentID, "a newer version of the skill")
+			if err != nil {
 				return err
+			}
+			if row == nil {
+				return ErrSkillChanged
 			}
 		}
 		var count int
@@ -1041,14 +1045,23 @@ func (s *Store) ArchiveMemory(ctx context.Context, id uuid.UUID, agentID string,
 }
 
 func archiveMemory(ctx context.Context, db memoryWriter, id uuid.UUID, agentID string, tenantID uuid.UUID, archivedBy, reason string) (json.RawMessage, *uuid.UUID, error) {
-	// Delete first: of two concurrent archives (or updates) only one gets the row.
+	// Serialize competing archives on the live row. Delete only after saving
+	// it, so an ID collision with another owner leaves both rows untouched.
 	var row json.RawMessage
 	var fileID *uuid.UUID
-	err := db.QueryRow(ctx, `WITH d AS (DELETE FROM memories WHERE id = $1 AND agent_id = $2 AND tenant_id = $3 RETURNING *)
-		INSERT INTO memory_archive (id, tenant_id, agent_id, memory, archived_by, reason)
-		SELECT d.id, d.tenant_id, d.agent_id, to_jsonb(d), $5, NULLIF($4,'') FROM d
-		ON CONFLICT (id) DO UPDATE SET memory = EXCLUDED.memory, archived_at = NOW(), reason = EXCLUDED.reason
-		RETURNING memory, (memory->>'file_id')::uuid`, id, agentID, tenantID, reason, archivedBy).Scan(&row, &fileID)
+	err := db.QueryRow(ctx, `WITH source AS (
+			SELECT * FROM memories WHERE id=$1 AND agent_id=$2 AND tenant_id=$3 FOR UPDATE
+		), saved AS (
+			INSERT INTO memory_archive (id, tenant_id, agent_id, memory, archived_by, reason)
+			SELECT s.id, s.tenant_id, s.agent_id, to_jsonb(s), $5, NULLIF($4,'') FROM source s
+			ON CONFLICT (id) DO UPDATE SET memory = EXCLUDED.memory, archived_at = NOW(),
+				archived_by = EXCLUDED.archived_by, reason = EXCLUDED.reason
+			WHERE memory_archive.tenant_id = EXCLUDED.tenant_id AND memory_archive.agent_id = EXCLUDED.agent_id
+			RETURNING id, memory
+		)
+		DELETE FROM memories m USING saved
+		WHERE m.id=saved.id AND m.agent_id=$2 AND m.tenant_id=$3
+		RETURNING saved.memory, m.file_id`, id, agentID, tenantID, reason, archivedBy).Scan(&row, &fileID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil, nil
 	}
@@ -1238,7 +1251,8 @@ func (s *Store) MemoryHistory(ctx context.Context, id uuid.UUID, agentID string,
 		return nil, false, err
 	}
 	var archived bool
-	err = s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM memory_archive WHERE id = $1 AND agent_id = $2 AND tenant_id = $3)`,
+	ctx = memoryScope(ctx, tenantID, agentID)
+	err = s.RLS.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM memory_archive WHERE id = $1 AND agent_id = $2 AND tenant_id = $3)`,
 		id, agentID, tenantID).Scan(&archived)
 	return out, archived, err
 }
@@ -1289,9 +1303,11 @@ func (s *Store) ActionCountsToday(ctx context.Context, agentID string) (map[stri
 
 // --- Relations ------------------------------------------------------------------------
 
+// RelationsTouching returns only edges within the caller's authorized set.
+// An edge may survive after one of the notes is no longer shared.
 func (s *Store) RelationsTouching(ctx context.Context, ids []uuid.UUID) ([]domain.Relation, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT source_memory_id, target_memory_id, relation_type, COALESCE(confidence, 1.0)::REAL
-		FROM memory_relations WHERE source_memory_id = ANY($1) OR target_memory_id = ANY($1)`, ids)
+		FROM memory_relations WHERE source_memory_id = ANY($1) AND target_memory_id = ANY($1)`, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -1344,7 +1360,7 @@ func (s *Store) ImportedMemories(ctx context.Context, agent string, tenant uuid.
 	for i := range live {
 		found[live[i].ID] = &live[i]
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT id FROM memory_archive WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids)
+	rows, err := s.RLS.Query(ctx, `SELECT id FROM memory_archive WHERE agent_id=$1 AND tenant_id=$2 AND id=ANY($3)`, agent, tenant, ids)
 	if err != nil {
 		return nil, err
 	}

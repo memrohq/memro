@@ -1589,7 +1589,7 @@ func (e *Engine) Reason(ctx context.Context, agentID string, tenantID uuid.UUID,
 
 func (e *Engine) relationsTouching(ctx context.Context, ids []uuid.UUID) ([]domain.Relation, error) {
 	rows, err := e.rlspool.Query(ctx, `SELECT source_memory_id, target_memory_id, relation_type, COALESCE(confidence, 1.0)::REAL
-		FROM memory_relations WHERE source_memory_id = ANY($1) OR target_memory_id = ANY($1)`, ids)
+		FROM memory_relations WHERE source_memory_id = ANY($1) AND target_memory_id = ANY($1)`, ids)
 	if err != nil {
 		return nil, err
 	}
