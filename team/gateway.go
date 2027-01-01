@@ -1,0 +1,312 @@
+// Copyright 2026 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+const lifetime = 10 * time.Minute
+const maxClaims = 32
+
+var label = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+var segment = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+
+func secret() string {
+	var data [32]byte
+	rand.Read(data[:])
+	return hex.EncodeToString(data[:])
+}
+
+func validPath(p string) bool {
+	if len(p) > 512 {
+		return false
+	}
+	for _, part := range strings.Split(p, "/") {
+		if !segment.MatchString(part) || strings.HasSuffix(part, ".") || strings.EqualFold(part, ".git") {
+			return false
+		}
+	}
+	return true
+}
+
+type operation struct {
+	Action string `json:"action"`
+	Path   string `json:"path,omitempty"`
+	Seq    uint64 `json:"seq"`
+}
+type entry struct {
+	Path   string    `json:"path"`
+	Member string    `json:"member"`
+	Until  time.Time `json:"until"`
+}
+type reply struct {
+	Result string  `json:"result"`
+	Claims []entry `json:"claims,omitempty"`
+	Ticket string  `json:"ticket,omitempty"`
+}
+type member struct {
+	name, session string
+	ticket        [32]byte
+	paired        bool
+	failures      int
+	until         time.Time
+	seq           uint64
+	leases        map[string]string
+}
+
+type gateway struct {
+	mu            sync.Mutex
+	addr, project string
+	local         coordinator
+	members       map[string]*member // client certificate fingerprint, approved at the host
+	now           func() time.Time
+	closed        bool
+}
+
+func (g *gateway) invite(name, fp string) (string, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	raw, err := hex.DecodeString(fp)
+	if g.closed || !label.MatchString(name) || err != nil || len(raw) != 32 || hex.EncodeToString(raw) != fp {
+		return "", errors.New("invalid alias or fingerprint")
+	}
+	for key, m := range g.members {
+		if !g.now().Before(m.until) {
+			delete(g.members, key)
+			continue
+		}
+		if key == fp || name == m.name {
+			return "", errors.New("already enrolled")
+		}
+	}
+	if len(g.members) >= 16 {
+		return "", errors.New("team full")
+	}
+	code := secret()
+	g.members[fp] = &member{name: name, session: "team:" + secret(), ticket: sha256.Sum256([]byte(code)), until: g.now().Add(lifetime), leases: make(map[string]string)}
+	return code, nil
+}
+
+// Invalidate first. A coordinator failure can leave a short blocking lease,
+// never an authorization to keep using this gateway.
+func (g *gateway) revoke(name string) string {
+	g.mu.Lock()
+	var target *member
+	for fp, m := range g.members {
+		if m.name == name {
+			target = m
+			delete(g.members, fp)
+			break
+		}
+	}
+	g.mu.Unlock()
+	if target == nil {
+		return "unknown member"
+	}
+	for resource, id := range target.leases {
+		if g.local.release(resource, target.session, id) != nil {
+			return "revoked; outstanding claims expire within 60 seconds"
+		}
+	}
+	return "revoked"
+}
+
+func fingerprint(der []byte) string {
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:])
+}
+
+func (g *gateway) verify(state tls.ConnectionState) error {
+	if len(state.PeerCertificates) != 1 {
+		return errors.New("expected one device")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m := g.members[fingerprint(state.PeerCertificates[0].Raw)]
+	if g.closed || m == nil || !g.now().Before(m.until) {
+		return errors.New("unpaired device")
+	}
+	return nil
+}
+
+func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	deny := func() { http.Error(w, "denied", http.StatusForbidden) }
+	// No browser clients in this protocol. Reject even a same-site Origin.
+	if r.TLS == nil || len(r.TLS.PeerCertificates) != 1 || r.Host != g.addr || r.Method != "POST" ||
+		r.RequestURI != "/v1/"+g.project || len(r.Header.Values("Origin")) != 0 ||
+		len(r.Header.Values("Sec-Fetch-Site")) != 0 || len(r.Header.Values("Authorization")) != 1 ||
+		len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/json" ||
+		len(r.TransferEncoding) != 0 || r.ContentLength < 1 || r.ContentLength > 2048 {
+		deny()
+		return
+	}
+	auth, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || len(auth) != 64 {
+		deny()
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2048))
+	var op operation
+	if err != nil || json.Unmarshal(raw, &op) != nil {
+		deny()
+		return
+	}
+	// Only the canonical client encoding is accepted, including key order.
+	canonical, _ := json.Marshal(op)
+	if !bytes.Equal(raw, canonical) {
+		deny()
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m := g.members[fingerprint(r.TLS.PeerCertificates[0].Raw)]
+	hash := sha256.Sum256([]byte(auth))
+	if g.closed || m == nil || !g.now().Before(m.until) || r.Context().Err() != nil {
+		deny()
+		return
+	}
+	if subtle.ConstantTimeCompare(hash[:], m.ticket[:]) != 1 {
+		if !m.paired {
+			m.failures++
+			if m.failures >= 3 {
+				delete(g.members, fingerprint(r.TLS.PeerCertificates[0].Raw))
+			}
+		}
+		deny()
+		return
+	}
+	var out reply
+	if !m.paired {
+		if op != (operation{Action: "pair"}) {
+			deny()
+			return
+		}
+		out = reply{Result: "paired", Ticket: secret()}
+		m.ticket = sha256.Sum256([]byte(out.Ticket))
+		m.paired = true
+		m.until = g.now().Add(lifetime)
+	} else {
+		if op.Seq != m.seq+1 || op.Action == "pair" {
+			deny()
+			return
+		}
+		m.seq = op.Seq
+		out, err = g.execute(m, op)
+		if err != nil || !g.now().Before(m.until) {
+			http.Error(w, "no confirmed grant", 503)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(out)
+}
+
+func (g *gateway) execute(m *member, op operation) (reply, error) {
+	if op.Action == "active" && op.Path != "" || op.Action != "active" && !validPath(op.Path) {
+		return reply{Result: "invalid"}, nil
+	}
+	resource := g.project + "/" + op.Path
+	switch op.Action {
+	case "claim":
+		if _, held := m.leases[resource]; !held && len(m.leases) >= maxClaims {
+			rows, err := g.local.active()
+			if err != nil {
+				return reply{}, err
+			}
+			live := make(map[string]string)
+			for _, row := range rows {
+				if row.Session == m.session && row.ID != "" && m.leases[row.Resource] == row.ID && row.Expires.After(g.now()) {
+					live[row.Resource] = row.ID
+				}
+			}
+			m.leases = live
+			if len(live) >= maxClaims {
+				return reply{Result: "limit"}, nil
+			}
+		}
+		seconds := min(60, int(m.until.Sub(g.now()).Seconds()))
+		if seconds < 5 {
+			return reply{}, unavailable
+		}
+		var grant struct {
+			Granted *bool
+			ID      string    `json:"lease_id"`
+			Expires time.Time `json:"expires_at"`
+		}
+		if g.local.call("claim", map[string]any{"resource": resource, "session_id": m.session, "ttl_seconds": seconds}, &grant) != nil || grant.Granted == nil {
+			return reply{}, unavailable
+		}
+		if !*grant.Granted {
+			return reply{Result: "blocked"}, nil
+		}
+		if grant.ID == "" || !grant.Expires.After(g.now()) || grant.Expires.After(g.now().Add(time.Minute)) {
+			return reply{}, unavailable
+		}
+		m.leases[resource] = grant.ID
+		return reply{Result: "granted", Claims: []entry{{op.Path, m.name, grant.Expires}}}, nil
+	case "release":
+		id, ok := m.leases[resource]
+		if !ok {
+			return reply{Result: "not owned"}, nil
+		}
+		if g.local.release(resource, m.session, id) != nil {
+			return reply{}, unavailable
+		}
+		delete(m.leases, resource)
+		return reply{Result: "released"}, nil
+	case "active", "check":
+		rows, err := g.local.active()
+		if err != nil {
+			return reply{}, err
+		}
+		result := reply{Result: "active"}
+		if op.Action == "check" {
+			result.Result = "unclaimed"
+		}
+		for _, row := range rows {
+			if row.Released != "" || !row.Expires.After(g.now()) {
+				continue
+			}
+			if op.Action == "check" {
+				if row.Resource == resource || strings.HasPrefix(row.Resource, resource+"/") || strings.HasPrefix(resource, row.Resource+"/") {
+					if row.Session != m.session {
+						return reply{Result: "blocked"}, nil
+					}
+					if row.Resource == resource && row.ID != "" && row.ID == m.leases[resource] {
+						result.Result = "held"
+						result.Claims = []entry{{op.Path, m.name, row.Expires}}
+					}
+				}
+				continue
+			}
+			path, ok := strings.CutPrefix(row.Resource, g.project+"/")
+			if !ok || !validPath(path) {
+				continue
+			}
+			for _, peer := range g.members {
+				if peer.session == row.Session && row.ID != "" && peer.leases[row.Resource] == row.ID && g.now().Before(peer.until) {
+					result.Claims = append(result.Claims, entry{path, peer.name, row.Expires})
+				}
+			}
+		}
+		return result, nil
+	}
+	return reply{Result: "invalid"}, nil
+}

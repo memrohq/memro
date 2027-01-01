@@ -851,7 +851,7 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
     if (url.pathname === "/health") {
       const nonce = url.searchParams.get("nonce") || "";
       return send(200, {
-        ok: true, pid: process.pid, machine_id: machine,
+        ok: true, pid: process.pid, machine_id: machine, offline_only: !cloud,
         ...(memory && { memory_max_chars: memoryMaxChars, local_embeddings: memory.supportsEmbeddings, distinct_search: true, save_ids: true }),
         ...(nonce ? { proof: crypto.createHmac("sha256", token).update(nonce).digest("hex") } : {}),
       });
