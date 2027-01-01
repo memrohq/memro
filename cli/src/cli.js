@@ -1011,10 +1011,15 @@ const codexHooksNote = (hooked, mode) =>
 
 // One receipt per local profile across tools, worktrees and reconnects.
 // Exclusive creation also prevents simultaneous setups from asking twice.
-function inviteStar() {
+function firstSetupNotice(file) {
   try {
-    fs.writeFileSync(path.join(memroHome(), ".memro", "connect-star-shown"), "", { flag: "wx", mode: 0o600 });
-  } catch { return; } // Already shown or state unavailable. Setup still succeeded.
+    fs.writeFileSync(path.join(memroHome(), ".memro", file), "", { flag: "wx", mode: 0o600 });
+    return true;
+  } catch { return false; } // Already shown or state unavailable. Setup still succeeded.
+}
+
+function inviteStar() {
+  if (!firstSetupNotice("connect-star-shown")) return;
   process.stdout.write(ui.c.dim("   ★ A GitHub star helps more developers like you discover Memro.\n     https://github.com/memrohq/memro") + "\n\n");
 }
 
@@ -1041,6 +1046,11 @@ function connectSummary(opts, interactiveSetup, clean) {
         : count === 1 ? "the configured tool" : "your configured tools";
       ui.report(ui.c.bold(`Restart ${restart} to load Memro.`));
       for (const note of codexHooksNote(hooked, opts.hookMode)) ui.report(note);
+      if (verified && interactiveSetup && opts.memory && firstSetupNotice("connect-memory-tip-shown")) {
+        ui.gap();
+        ui.report("After restart, paste this into your agent");
+        ui.report("Ask me how to run tests in this project. Save my answer in Memro for this project, then recall it and show me what you found.");
+      }
       ui.outro(verified ? "Setup complete." : "Review the warnings above.");
       if (verified && interactiveSetup) inviteStar();
     },

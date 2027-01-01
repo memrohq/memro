@@ -4,23 +4,29 @@ Rules your AI coding agents follow, and [Memro](https://memro.co) memory, with o
 
 > ★ If Memro helps your agents, [star it on GitHub](https://github.com/memrohq/memro). Stars are how developers like you find us, and how we find the people we build with.
 
-## Try your first memory
-
-Connect Codex or Claude Code on this computer with one command. If both
-are installed, pick one when prompted.
+## Save your first project decision
 
 ```sh
-npx --yes memro-cli@latest quickstart
+npx memro-cli@latest connect
 ```
 
-To skip the picker, append `codex` or `claude`. Quickstart configures that
-tool across projects. It saves a sample in a temporary workspace, recalls
-it in a fresh memory session and deletes the workspace. No account or model
-download is needed. Your own memories stay separate.
+Choose where to store memories and which tools to connect. Restart your
+configured tool. In Codex, approve Memro once in `/hooks` to enable
+coordination. Setup checks the configuration without saving a sample.
 
-Open or restart the tool and tell it a real project decision to remember.
-In Codex, approve Memro once in `/hooks` to enable coordination.
-Use `memro connect` for other tools, a shared account or project-only setup.
+Open your project and paste this into your agent.
+
+> Ask me how to run tests in this project. Save my answer in Memro for this project, then recall it and show me what you found.
+
+Give it the actual test command, leaving out any credentials. In a fresh
+conversation in the same project, ask “Using Memro, how do I run the tests?”
+Check that it returns the command you gave it. If the tool cannot find Memro,
+run `npx memro-cli@latest doctor` and check the configured client.
+
+For a separate offline walkthrough, `npx --yes memro-cli@latest quickstart`
+configures Codex or Claude Code across projects and tests a sample in a
+temporary workspace. It removes that workspace afterward. Append `codex` or
+`claude` to skip the picker.
 
 ## Run locally without an account
 
