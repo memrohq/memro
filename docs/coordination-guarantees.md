@@ -91,12 +91,14 @@ the file list when the primary checkout is on an older feature branch.
 
 | Workspace | Idle wake |
 |---|---|
-| herdr | Verified session and pane, locally or via a saved machine |
+| Herdr | Verified session and pane on the receiving machine or through a saved machine |
 | Orca | Verified terminal on the local or named paired server |
 | T3 Code | Verified local thread |
-| VS Code terminal | Queued until the agent next acts |
-| Terminal.app, iTerm and other terminals | Queued until the agent next acts |
+| Codex or Claude Code started with `memro run … --listen` | Takes the next message as a turn while idle, including in PowerShell, Command Prompt and regular terminals |
+| Unmanaged shells and editor terminals | Queued until the next supported hook |
 | Unknown | Queued until the agent next acts |
+
+For a [terminal listener](quickstart.md#work-with-agents), use the printed session ID and keep the process running. A queued message does not mean the agent started a turn. Agents waiting for permission still need a human response.
 
 Without a provider session ID, Memro asks Orca to confirm a live, writable
 terminal running the expected agent in this checkout. Lookup and wake use
@@ -113,7 +115,7 @@ Across all rows, Claude Code reports permission notifications and Codex
 0.174 reports tool approvals through `PermissionRequest`. Memro records the
 redacted reason without answering. Initial project and hook trust prompts
 precede trusted hook execution and cannot be observed this way. Reconnect
-with `npx memro-cli connect --client codex` and review changed hooks in
+with `npx memro-cli@latest connect --client codex` and review changed hooks in
 `/hooks`. The workspace matrix in `cli/test/workspace.test.js` checks each row.
 
 ## Changed symbols in committed work
@@ -200,7 +202,7 @@ Older senders may omit the field. Compare known values with the expected
 build to identify machines needing a reinstall. The stamp describes the
 last installation and does not detect subsequent manual edits.
 
-When the CLI runs (except disconnect), it checks an existing installation
+Most CLI commands check an existing installation
 against the bundled runtime. Automatic updates and coordinator restarts require
 a strictly higher SemVer version. Build metadata and hook digests do not affect
 precedence, so switching between a checkout and a published CLI at the same
@@ -212,6 +214,12 @@ writes the stamp last. It downloads nothing and leaves client registration
 and settings alone.
 Set `MEMRO_AUTO_UPDATE=0` or put `"auto_update_hooks": false` in
 `~/.memro/local.json` to disable automatic updates.
+
+`memro --version` reads local metadata only. The coordinator build is the last
+one recorded at startup. `memro update --check` queries npm and caches its
+answer without installing anything. `memro update` verifies the global npm
+package after installation and runs the same guarded hook upgrade in a fresh
+process. Both npm operations require `--yes` in offline mode.
 
 The installed local coordinator checks the stamp once a second. It waits for
 open requests, sync batches and conflict scans to finish, saves outstanding

@@ -374,6 +374,15 @@ func (g *gateway) execute(m *member, op operation) (reply, error) {
 	return g.claimOperation(m, op)
 }
 
+// The coordinator starts its TTL after the gateway requests it. Never
+// tell a device it can edit past either its session or the actual lease.
+func (m *member) editUntil(expires time.Time) time.Time {
+	if m.until.Before(expires) {
+		return m.until
+	}
+	return expires
+}
+
 // Use the same visibility boundary for active and denied paths. A local
 // session, or a grant no longer tracked by this host, stays anonymous.
 func (g *gateway) publicClaim(row lease) *entry {
@@ -384,7 +393,7 @@ func (g *gateway) publicClaim(row lease) *entry {
 	}
 	for _, peer := range g.members {
 		if peer.paired && peer.session == row.Session && now.Before(peer.until) && peer.leases[row.Resource] == row.ID {
-			return &entry{path, peer.name, row.Expires}
+			return &entry{path, peer.name, peer.editUntil(row.Expires)}
 		}
 	}
 	return nil
@@ -471,7 +480,7 @@ func (g *gateway) claimOperation(m *member, op operation) (reply, error) {
 			return reply{}, unavailable
 		}
 		m.leases[resource] = grant.ID
-		return reply{Result: "granted", Claims: []entry{{op.Path, m.name, grant.Expires}}}, nil
+		return reply{Result: "granted", Claims: []entry{{op.Path, m.name, m.editUntil(grant.Expires)}}}, nil
 	case "release":
 		id, ok := m.leases[resource]
 		if !ok {
@@ -502,7 +511,7 @@ func (g *gateway) claimOperation(m *member, op operation) (reply, error) {
 					}
 					if row.Resource == resource && row.ID != "" && row.ID == m.leases[resource] {
 						result.Result = "held"
-						result.Claims = []entry{{op.Path, m.name, row.Expires}}
+						result.Claims = []entry{{op.Path, m.name, m.editUntil(row.Expires)}}
 					}
 				}
 				continue

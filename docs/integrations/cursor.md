@@ -2,15 +2,19 @@
 
 [Cursor](https://cursor.com) is an AI-powered code editor built on VS Code. Integrating Memro gives Cursor Composer and Chat persistent memory of your conventions, tech stack nuances, and debugging decisions across edits.
 
-## Quick Setup
+## Quick setup
 
-Run the automated CLI connector from your project root:
+Run `npx memro-cli@latest connect` and select this tool. Choose local memory
+for one computer or Memro Cloud to work across machines. Restart the tool
+after setup.
 
-```bash
-npx memro-cli connect --project --client cursor
+For local memory in just this repository, run the following from its root.
+
+```sh
+npx memro-cli@latest connect --offline --project --client cursor
 ```
 
-This creates or updates `./.cursor/mcp.json`.
+For an existing installation, follow the [update instructions](../quickstart.md#update-memro).
 
 ## Manual Configuration
 

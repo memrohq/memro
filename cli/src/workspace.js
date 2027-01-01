@@ -189,6 +189,29 @@ function foreground(agent, run, where, timeout) {
   return info.foreground_processes[0];
 }
 
+// A Codex hook on Windows can be wrapped in PowerShell or cmd. Only inspect
+// this hook's parent chain, stop at the first non-shell process, and never
+// take the pane or a PID from a message. A failed lookup leaves the inbox intact.
+function windowsCodexParent(parent, run, remaining) {
+  if (!Number.isSafeInteger(parent) || parent <= 1 || remaining < 1) return null;
+  const shell = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const script = `$ErrorActionPreference = 'Stop'
+    $n = ${parent}
+    for ($i = 0; $i -lt 6; $i++) {
+      $p = Get-CimInstance Win32_Process -Filter "ProcessId=$n" -Property Name,ParentProcessId,CreationDate
+      if (!$p -or ($childTime -and $p.CreationDate -gt $childTime)) { break }
+      if ($p.Name -eq 'codex.exe') { Write-Output $n; break }
+      if ($p.Name -notin @('powershell.exe','pwsh.exe','cmd.exe','bash.exe','sh.exe')) { break }
+      $childTime = $p.CreationDate
+      $n = $p.ParentProcessId
+    }`;
+  const pid = Number(run(shell, ["-NoProfile", "-NonInteractive", "-Command", script], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+    timeout: Math.min(1200, remaining), maxBuffer: 256,
+  }).trim());
+  return Number.isSafeInteger(pid) && pid > 1 ? pid : null;
+}
+
 // Direct parent works without a process utility. When a POSIX shell wraps
 // the hook, walk only its parents, within the same overall lookup deadline.
 function hasParent(target, parent, platform, run, deadline) {
@@ -227,7 +250,7 @@ export function discoverHerdr(session, cwd, {
   const result = (workspace) => ({ workspace, cache: { key, workspace, until: now + (workspace.verified ? 10000 : 1000) } });
   const unknown = () => result({ kind: "unknown", id: null, verified: false });
   try {
-    const deadline = performance.now() + 180;
+    const deadline = performance.now() + (platform === "win32" ? 1400 : 180);
     const where = (env.HERDR_SESSION || env.HERDR_ENV === "1") ? ["--session", env.HERDR_SESSION || "default"] : [];
     const agents = listHerdr(run, where);
     const match = herdrAgent(agents, session);
@@ -236,12 +259,18 @@ export function discoverHerdr(session, cwd, {
     const candidates = agents.filter((a) => unidentifiedCodex(a) && sameDirectory(a.foreground_cwd || a.cwd, cwd));
     // Multiple panes can run Codex in the same checkout. Directory alone
     // proves nothing. Require exactly one ancestry match within the budget.
-    let matchByPid;
+    const processes = [];
     for (const agent of candidates) {
       const remaining = Math.floor(deadline - performance.now());
       if (remaining <= 0) return unknown();
       const proc = foreground(agent, run, where, Math.min(80, remaining));
-      if (!sameDirectory(proc?.cwd, cwd) || !hasParent(proc.pid, parent, platform, run, deadline)) continue;
+      if (sameDirectory(proc?.cwd, cwd) && Number.isSafeInteger(proc.pid) && proc.pid > 1) processes.push({ agent, proc });
+    }
+    let matchByPid;
+    const ancestor = platform === "win32" && processes.length && !processes.some(({ proc }) => proc.pid === parent)
+      ? windowsCodexParent(parent, run, Math.floor(deadline - performance.now())) : parent;
+    for (const { agent, proc } of processes) {
+      if (!hasParent(proc.pid, ancestor, platform, run, deadline)) continue;
       if (matchByPid) return unknown();
       matchByPid = { kind: "herdr", id: agent.pane_id, verified: true, source: "codex_ancestry",
         terminal_id: agent.terminal_id, pid: proc.pid, cwd };
@@ -292,11 +321,13 @@ export const WORKSPACE_ADAPTERS = [
 
 /** Identify the terminal adapter without trusting inherited pane ids. */
 export function detectWorkspace(session, env = process.env, run = execFileSync, cwd = process.cwd()) {
+  let fallback;
   for (const adapter of WORKSPACE_ADAPTERS) {
     const result = adapter.detect(session, env, run, cwd);
-    if (result) return result;
+    if (result?.verified) return result;
+    fallback ||= result;
   }
-  return { kind: "unknown", id: null, verified: false };
+  return fallback || { kind: "unknown", id: null, verified: false };
 }
 
 export function workspaceTag(workspace, env = process.env) {

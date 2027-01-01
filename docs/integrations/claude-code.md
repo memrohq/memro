@@ -2,17 +2,19 @@
 
 Anthropic's [Claude Code](https://docs.anthropic.com/en/docs/agents-and-tools/claude-code/overview) CLI is an agentic coding environment that excels at codebase exploration and modification. By integrating Memro, Claude Code remembers architecture decisions, preferences, and operational rules across sessions without needing context injected every time.
 
-## Quick Setup
+## Quick setup
 
-Run the automated CLI connector from your project root:
+Run `npx memro-cli@latest connect` and select this tool. Choose local memory
+for one computer or Memro Cloud to work across machines. Restart the tool
+after setup.
 
-```bash
-npx memro-cli connect --project --client claude
+For local memory in just this repository, run the following from its root.
+
+```sh
+npx memro-cli@latest connect --offline --project --client claude
 ```
 
-This performs two actions:
-1. Adds Memro to `./.mcp.json` so Claude Code registers tools on launch.
-2. Injects instructions into `./CLAUDE.md` between `<!-- memro:start -->` and `<!-- memro:end -->` teaching Claude to recall context on task startup and save lasting facts.
+For an existing installation, follow the [update instructions](../quickstart.md#update-memro).
 
 ## Manual Configuration
 

@@ -11,7 +11,7 @@ Windsurf, Gemini CLI, OpenCode, Antigravity, Claude Desktop and others.
 | Streamable HTTP (recommended) | `https://mcp.memro.co/mcp` | `http://localhost:8080/mcp` |
 | SSE (legacy clients) | `https://mcp.memro.co/sse/` | `http://localhost:8080/sse/` |
 
-Every connection authenticates with an [API key](authentication.md#api-keys):
+Each hosted connection authenticates with an [API key](authentication.md#api-keys):
 `Authorization: Bearer memro_sk_…`. Only the legacy SSE endpoint also accepts
 `?token=memro_sk_…`, for clients that can't set headers; `/mcp` requires the
 header, which keeps the key out of logs. A
@@ -20,7 +20,9 @@ memories. Requests without a valid key get `401`.
 
 ## Set up
 
-`npx memro-cli connect` configures every tool it finds. To do it by hand:
+Run `npx memro-cli@latest connect` and select the tools to configure.
+Local setup installs a stdio server without an API key. For setup and updates,
+see the [quickstart](quickstart.md). The examples below configure hosted MCP manually.
 
 **Claude Code**
 

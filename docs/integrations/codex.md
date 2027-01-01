@@ -2,17 +2,19 @@
 
 OpenAI Codex and autonomous coding agents benefit from persistent memory across complex refactoring runs and terminal sessions.
 
-## Quick Setup
+## Quick setup
 
-Run the automated CLI connector from your project root:
+Run `npx memro-cli@latest connect` and select this tool. Choose local memory
+for one computer or Memro Cloud to work across machines. Restart the tool
+after setup. In Codex, run `/hooks` once to approve Memro if hooks are enabled.
 
-```bash
-npx memro-cli connect --project --client codex
+For local memory in just this repository, run the following from its root.
+
+```sh
+npx memro-cli@latest connect --offline --project --client codex
 ```
 
-This configures:
-1. `./.codex/config.toml` with the Memro MCP server.
-2. `./AGENTS.md` with guidelines directing Codex to retrieve relevant memory before modifying code and store permanent decisions.
+For an existing installation, follow the [update instructions](../quickstart.md#update-memro).
 
 ## Manual Configuration
 

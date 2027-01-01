@@ -172,6 +172,10 @@ new pairing. Pairing still expires after ten minutes. No device key is saved.
 ### Run one ticket
 
 1. Read `board` for IDs and revisions, and `coverage` for acceptance criteria.
+   A blocked ticket lists the prerequisites still awaiting approval, with each
+   current owner and stage. If its owner is suspended, the board also explains
+   how the host can unblock it. Private HTML exports show the same information
+   at the time of export.
    The host can use `assign form v1 ben` to change an owner. Refresh after
    changes. Stale revisions are refused.
 2. For an unchanged plan, Ada enters `start form v1`. Only a confirmed

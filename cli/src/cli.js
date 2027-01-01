@@ -51,6 +51,8 @@ const CONNECT_STAR = "★ If Memro helps, star it on GitHub: github.com/memrohq/
 const HELP = `memro-cli — connect your AI tools to Memro memory
 
 Usage
+  memro quickstart [codex|claude]
+                             Connect one tool locally and see a memory recalled in a new session
   npx memro-cli init         Keep this repo's rules in .memro/rules.md, no account:
                              add the hooks that save the rules you state, show them
                              to every agent and warn when an edit breaks one
@@ -74,6 +76,8 @@ Usage
   memro share --team <id> --project <id> | --topic <name> | --all
                              Preview personal memories, then confirm or undo a batch
   npx memro-cli status       Show the connected account and configured tools
+  memro --version            Show CLI, hooks, coordinator and last known npm release
+  memro update [--check]     Update the global CLI and existing hooks, or just check npm
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
                              whether the Memro server accepts it
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
@@ -168,6 +172,8 @@ Usage
                              Finish a board task by hand (or cancel it); task link
                              <id> <pr-url> finishes it automatically when the PR
                              merges or closes, which task sync, new and check notice
+  npx memro-cli listen --adapter ./trusted-adapter.mjs
+                             Receive inbox messages in a trusted local tool
   npx memro-cli run <claude|codex> "<task>"
                              Start an agent on a task in a new git worktree; its
                              permission prompts go to your phone and desktop, and
@@ -241,6 +247,9 @@ export function parseArgs(argv) {
       if (!opts.embeddings || !["keywords", "local", "ollama", "openai", "voyage"].includes(opts.embeddings)) {
         throw Error("Choose --embeddings keywords|local|ollama|openai|voyage");
       }
+    } else if (a === "--adapter" && opts.command === "listen") {
+      if (opts.adapter || !argv[i + 1] || argv[i + 1].startsWith("-")) throw Error("Pass one trusted local .mjs adapter.");
+      opts.adapter = argv[++i];
     } else if (a === "--here" && opts.command === "run") {
       opts.here = true;
     } else if (a === "--listen" && opts.command === "run") {
@@ -564,7 +573,7 @@ async function offlineRequest(route, method, json) {
   return { ok: res.ok, status: res.status, data };
 }
 
-async function request(api, route, { method = "GET", json, key, headers = {}, checkout = process.cwd() } = {}) {
+async function request(api, route, { method = "GET", json, key, headers = {}, signal, checkout = process.cwd() } = {}) {
   if (!key && !route.startsWith("/auth/") && offline()) return offlineRequest(route, method, json);
   const repoID = route.startsWith("/coordination/") ? repoIdentity(checkout) : "";
   if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
@@ -576,7 +585,7 @@ async function request(api, route, { method = "GET", json, key, headers = {}, ch
   let res;
   try {
     res = await fetch(api + route, {
-      method,
+      method, signal,
       headers: { ...headers, ...(json ? { "Content-Type": "application/json" } : {}), ...(key ? { Authorization: `Bearer ${key}` } : {}) },
       body: json ? JSON.stringify(json) : undefined,
     });
@@ -1067,7 +1076,7 @@ function setupBoardCommand(c, scope, cwd, width) {
 function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, hooked = new Set() }) {
   const width = Math.max(0, ...targets.map((c) => c.name.length)) + 2;
   let ok = 0;
-  const stdio = opts.memory && installLocalMCP();
+  const stdio = opts.memory && installLocalMCP({ preserveBuild: opts.quickstart });
   for (const c of targets) {
     try {
       const existing = opts.memory || preserveRemote ? readServer(c.file(scope, cwd)) : null;
@@ -1077,7 +1086,7 @@ function installLocalTools(opts, { targets, scope, cwd, preserveRemote = false, 
       }
       const register = opts.hooks && HOOK_TARGETS[c.id] && !(opts.hookMode === "messages" && c.id === "windsurf");
       if (register) {
-        installHooks({ scope, cwd, tool: c.id, mode: opts.hookMode });
+        installHooks({ scope, cwd, tool: c.id, mode: opts.hookMode, preserveBuild: opts.quickstart });
         const health = checkHooks({ scope, cwd, tool: c.id });
         if (health.configured) hooked.add(c.id);
         else {
@@ -1808,7 +1817,7 @@ export async function send(opts, { run = execFileSync, has = onPath, log = conso
   const app = promptApp(status, run, has);
   if (app) return log(`Sent to ${to}, and woke it in its ${app}.`);
   const detail = herdrOf(status?.reason) ? ` Herdr: ${herdr.reason}.` : "";
-  log(`Queued: will be delivered when ${to} next acts (expires in 2 hours).${detail}`);
+  log(`Queued: waiting for ${to} to check its inbox (expires in 2 hours).${detail}`);
 }
 
 async function plan(opts) {
@@ -2662,7 +2671,40 @@ async function local(opts) {
 const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents", "machines", "conflicts", "timeline", "summary",
   "remember", "recall", "send", "note", "plan", "release", "rules", "land"]);
 
+async function quickstart(args) {
+  const { chooseTool, demonstrateMemory } = await import("./quickstart.js");
+  const tool = await chooseTool(args);
+  if (!tool) return;
+  const file = tool.file("user", process.cwd());
+  const saved = readCredentials(CREDENTIALS(), false);
+  const server = readServer(file);
+  if (hasAccountKey({}, saved) || saved?.local_stack || (server && !server.offline) ||
+      (fs.existsSync(CREDENTIALS()) && saved?.mode !== "local")) {
+    throw Error("Quickstart needs a local profile. Your current connection is unchanged. Run memro demo to try a temporary memory.");
+  }
+  ui.intro("Memro", "Local setup · " + tool.name);
+  const hooked = new Set();
+  if (saved?.mode === "local" && server?.offline) {
+    ui.ok(tool.name, "Local memory is already configured");
+    if (checkHooks({ tool: tool.id }).configured) hooked.add(tool.id);
+  } else {
+    const opts = { quickstart: true, memory: true, instructions: true, hooks: readLocal().enabled !== false };
+    const ok = installLocalTools(opts, { targets: [tool], scope: "user", cwd: process.cwd(), hooked });
+    if (!ok || !readServer(file)?.offline) throw Error("Could not configure " + tool.name + ". Run memro doctor for details.");
+    if (!saved) saveCredentials({ mode: "local" });
+    if (opts.hooks) enableLocalCoordination();
+  }
+  demonstrateMemory(readServer(file)?.profile);
+  ui.outro("Open or restart " + tool.name + " to load Memro.", ...codexHooksNote(hooked));
+}
+
 export async function main(argv) {
+  if (argv[0] === "quickstart") return quickstart(argv.slice(1));
+  // Don't refresh hooks, open the keychain or check the network on a version query.
+  if (["--version", "-v", "update"].includes(argv[0])) {
+    const { updateCommand } = await import("./update.js");
+    return updateCommand(argv, cliVersion());
+  }
   if (argv[0] === "duplicates") return (await import("./duplicates.js")).duplicates(argv.slice(1));
   const opts = parseArgs(argv);
   if (opts.command === "embeddings" && (["status", "rebuild"].includes(opts.args[0]) ||
@@ -2798,6 +2840,23 @@ async function runCommand(opts) {
     case "login": return login(opts, { api: account(opts, { keyOptional: true }).api });
     case "approve": return answer("yes", opts, { api: account(opts, { keyOptional: true }).api });
     case "deny": return answer("no", opts, { api: account(opts, { keyOptional: true }).api });
+    case "listen": {
+      const { api, key } = account(opts);
+      const { listen, loadAdapter } = await import("./listen.js");
+      const adapter = await loadAdapter(opts.adapter);
+      const stop = new AbortController();
+      const cancel = () => stop.abort();
+      process.once("SIGINT", cancel);
+      process.once("SIGTERM", cancel);
+      try {
+        return await listen((route, json, session) => request(api, route, {
+          method: json ? "POST" : "GET", key, json, headers: { "X-Session-Id": session }, signal: AbortSignal.timeout(10000),
+        }), adapter, { signal: stop.signal });
+      } finally {
+        process.off("SIGINT", cancel);
+        process.off("SIGTERM", cancel);
+      }
+    }
     case "send": return send(opts);
     case "note": return note(opts);
     case "plan": return plan(opts);

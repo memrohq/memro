@@ -16,7 +16,7 @@ endpoints.
 
 ## API keys
 
-- Create: `npx memro-cli connect`, or dashboard → **API keys** → **New key**.
+- Create: `npx memro-cli@latest connect`, or dashboard → **API keys** → **New key**.
   The key is shown once; Memro stores only its SHA-256 hash.
 - Use: `Authorization: Bearer memro_sk_…`. The SDKs read `MEMRO_API_KEY`.
 - Revoke: dashboard → **API keys** → **Revoke**. It stops working immediately.
@@ -35,7 +35,7 @@ An organisation is the team: the owner invites people, and each person
 creates a key **for the team**:
 
 - Dashboard → **API keys** → **New key** → **Use for: <organisation> team**, or
-  choose it when approving `npx memro-cli connect` in the browser.
+  choose it when approving `npx memro-cli@latest connect` in the browser.
 - API: `POST /api-keys {"name", "team_id"}`, or `team_id` on
   `POST /auth/device/approve`. Only members of that organisation can.
 
@@ -136,7 +136,7 @@ whole flow and the limits of an agent nobody has claimed.
 don't cover the method or URL. Servers reject them by default; set
 `ALLOW_LEGACY_SIGNATURES=true` only if older clients require it. New code must use v2.
 
-## Device login (how `npx memro-cli connect` works)
+## Device login for Memro Cloud
 
 The CLI never sees your email or session. It follows the OAuth device flow
 ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)):
