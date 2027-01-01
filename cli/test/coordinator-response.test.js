@@ -43,16 +43,20 @@ async function fixture(t) {
   installHookFiles(hooks, { localMCP: true });
   const token = randomUUID(), requests = [];
   const resource = "shop/cart.js", session_id = "claude-code:abcdef12";
-  const state = { home, reply: unknown, fail: "/memory", requests };
+  const state = { home, probes: [], verifiedRoutes: [], reply: unknown, fail: "/memory", requests };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     const send = (data, status = 200) => {
       res.writeHead(status, { "Content-Type": "application/json", ...(data === refused && { "Retry-After": "1" }) });
       res.end(JSON.stringify(data));
     };
-    if (url.pathname === "/health") return send({ save_ids: true,
-      proof: createHmac("sha256", token).update(url.searchParams.get("nonce") || "").digest("hex") });
+    if (url.pathname === "/health") {
+      const nonce = url.searchParams.get("nonce");
+      state.probes.push({ nonce, auth: req.headers.authorization });
+      return send({ save_ids: true, proof: createHmac("sha256", token).update(nonce || "").digest("hex") });
+    }
     if (req.headers.authorization !== "Bearer " + token) return send({}, 401);
+    state.verifiedRoutes.push(url.pathname);
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const body = raw && JSON.parse(raw);
@@ -112,6 +116,19 @@ test("offline CLI and installed MCP report uncertain saves once, without disclos
     assert.equal(f.requests.length - before, 2);
     assert.equal(f.requests.at(-1).body.save_id, save_id);
   }
+});
+
+test("concurrent work shares one unauthenticated probe per installed hook process", async t => {
+  const f = await fixture(t);
+  for (let i = 1; i <= 2; i++) {
+    f.verifiedRoutes.length = 0;
+    await f.hook({ hook_event_name: "UserPromptSubmit", prompt: "What did we decide for the cart?" });
+    assert.ok(f.verifiedRoutes.length >= 2, JSON.stringify(f.verifiedRoutes));
+    assert.equal(f.probes.length, i);
+    assert.equal(f.probes.at(-1).auth, undefined);
+    assert.match(f.probes.at(-1).nonce, /^[0-9a-f]{32}$/);
+  }
+  assert.notEqual(f.probes[0].nonce, f.probes[1].nonce);
 });
 
 test("installed hook pauses the edit and never releases after an uncertain handoff", async t => {

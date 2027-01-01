@@ -502,7 +502,7 @@ export const HOOK_MODULES = Object.freeze([
   "blood-download.js", "blood-release.json", "migrations.js", "memory-staleness.js",
   "agent-events.js", "status.js", "workspace.js", "conflicts.js", "plan.js", "home.js", "child.js",
   "pr-events.js", "hook-version.js", "git-guard.js", "symbols.js", "symbol-uses.js", "symbol-status.js", "symbol-conflicts.js", "contracts.js",
-  "coordinator-response.js", "inbox-seen.js", "message-wake.js", "remote-runner.js", "task-pickup.js", "keychain.js", "conversation-id.js", "local-search.js", "light-store.js", "local-dashboard.js", "dashboard.html",
+  "coordinator-response.js", "loopback.js", "inbox-seen.js", "message-wake.js", "remote-runner.js", "task-pickup.js", "keychain.js", "conversation-id.js", "local-search.js", "light-store.js", "local-dashboard.js", "dashboard.html",
   "light-worker.js", "light-scan.js", "memory-secrets.js", "memory-context.js", "light-model.js", "light-search.js", "recall-budget.js", "blood-query.js", "light-vectors.js", "embedding-choices.js",
 ]);
 
