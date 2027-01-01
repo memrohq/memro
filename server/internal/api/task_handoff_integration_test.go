@@ -194,3 +194,25 @@ func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
 		t.Fatalf("approved %q: %v", approved, err)
 	}
 }
+
+func TestFinishNoticeUTF8Boundary(t *testing.T) {
+	e := setup(t)
+	_, owner := e.newTeam()
+	const lead, worker = "claude-code:lead", "codex:worker"
+	for _, tc := range []struct{ title, want string }{
+		{strings.Repeat("a", 119) + "é", strings.Repeat("a", 119) + "é"},
+		{strings.Repeat("界", 121), strings.Repeat("界", 120) + "…"},
+	} {
+		status, b := taskCall(e, owner.key, lead, "POST", "/coordination/tasks", map[string]any{"repo": "memro", "title": tc.title, "brief": "b", "assignee": worker, "allow_duplicate": true})
+		e.must(201, status, b, "create task with multibyte title")
+		var task taskView
+		if err := json.Unmarshal(b, &task); err != nil {
+			t.Fatal(err)
+		}
+		status, b = taskCall(e, owner.key, worker, "POST", "/coordination/tasks/"+task.ID+"/finish", map[string]any{"state": "completed", "note": "ok"})
+		e.must(200, status, b, "finish with valid UTF-8 notice")
+		if got := inbox(t, e, owner.key, lead); !strings.Contains(got, task.ID+" ("+tc.want+") is done. ok.") {
+			t.Fatalf("wrong title in notice: %q", got)
+		}
+	}
+}

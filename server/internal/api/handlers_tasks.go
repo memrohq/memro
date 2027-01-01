@@ -208,8 +208,8 @@ func taskNotice(r *http.Request, a Agent, t *store.Task, to, text string) *store
 		return nil
 	}
 	title := t.Title
-	if len(title) > 120 {
-		title = title[:120] + "…"
+	if chars := []rune(title); len(chars) > 120 {
+		title = string(chars[:120]) + "…"
 	}
 	if pr := taskPR(t); pr != "" && !strings.Contains(text, pr) {
 		text += " PR: " + pr
