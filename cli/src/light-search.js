@@ -37,7 +37,8 @@ export function lightSetupSummary(file) {
       };
     }
     case "keywords": return {
-      label: "Local memory · keyword search matches words and may miss paraphrases. For semantic search, download the local model with " +
+      label: "Local memory · keyword search matches words and may miss paraphrases. " +
+        (sqliteAvailable() ? "Download the local model for semantic search with " : "Update Node to enable node:sqlite, then run ") +
         `npx memro-cli embeddings use local --model ${localProfile.model} --yes`,
     };
     case "local": return { label: "Local memory · on-device model selected" };

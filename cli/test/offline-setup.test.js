@@ -346,6 +346,15 @@ test("non-interactive offline connect explains keyword recall and how to enable 
   assert.doesNotMatch(run("offline", "--client", "codex"), /embeddings use local|keyword search/);
 });
 
+test("keyword guidance includes the Node prerequisite when SQLite is unavailable", {
+  skip: !process.allowedNodeEnvironmentFlags.has("--no-experimental-sqlite"),
+}, t => {
+  const { env } = offlineHome(t);
+  const output = execFileSync(process.execPath, ["--no-experimental-sqlite", bin, "connect", "--offline", "--client", "codex"],
+    { env, cwd: env.HOME, encoding: "utf8", timeout: 30000 });
+  assert.match(output, /may miss paraphrases.*Update Node.*node:sqlite.*embeddings use local/);
+});
+
 test("Light reconnect discloses saved providers without starting them or printing settings", (t) => {
   const { env, run } = offlineHome(t);
   const dir = path.join(env.HOME, ".memro");
