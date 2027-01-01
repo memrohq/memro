@@ -6,6 +6,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -188,16 +189,119 @@ func TestInboxSyncedApprovalTargetsExactRequest(t *testing.T) {
 	}
 	cmd["command_id"], cmd["action"], cmd["expires_at"] = uuid.NewString(), "approve", time.Now().Add(time.Minute).UnixMilli()
 	cmd["request_id"], cmd["action_digest"] = items[0].Approval.RequestID, items[0].Approval.ActionDigest
-	code, body := e.do(nil, "", "POST", "/coordination/commands", j(cmd), commandBearer(session))
+	// An API key can publish a card, but only a signed-in person can answer it.
+	code, body := e.do(nil, "", "POST", "/coordination/commands", j(cmd), commandBearer(key))
+	e.must(403, code, body, "runner key cannot approve")
+	for _, tc := range []struct {
+		field string
+		value any
+		want  int
+	}{
+		{"expires_at", time.Now().Add(-time.Minute).UnixMilli(), 400},
+		{"expires_at", time.Now().Add(time.Hour).UnixMilli(), 400},
+		{"action_digest", "", 400},
+		{"action_digest", "digest-2", 409},
+		{"machine_id", "another-machine", 409},
+		{"attempt_id", "attempt-1", 409},
+		{"generation", "previous", 409},
+	} {
+		invalid := maps.Clone(cmd)
+		invalid[tc.field], invalid["command_id"] = tc.value, uuid.NewString()
+		code, body = e.do(nil, "", "POST", "/coordination/commands", j(invalid), commandBearer(session))
+		e.must(tc.want, code, body, "reject invalid "+tc.field)
+	}
+	code, body = e.do(nil, "", "POST", "/coordination/commands", j(cmd), commandBearer(session))
 	e.must(200, code, body, "answer exact synced prompt")
+	code, retry := e.do(nil, "", "POST", "/coordination/commands", j(cmd), commandBearer(session))
+	e.must(200, code, retry, "same answer is idempotent")
+	if string(body) != string(retry) {
+		t.Fatal("identical retry changed receipt")
+	}
+	opposite := maps.Clone(cmd)
+	opposite["action"] = "deny"
+	code, body = e.do(nil, "", "POST", "/coordination/commands", j(opposite), commandBearer(session))
+	e.must(409, code, body, "cannot change a queued answer under the same command ID")
 	status["request_id"] = "request-2"
 	sync()
+	// The request changed after enqueue and before the first runner poll.
+	poll := func() []map[string]any {
+		t.Helper()
+		code, body := e.do(nil, "", "GET", "/coordination/commands?machine_id="+machine, nil, commandBearer(key))
+		e.must(200, code, body, "poll pending answers")
+		var got struct{ Commands []map[string]any }
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.Commands
+	}
+	if got := poll(); len(got) != 0 {
+		t.Fatalf("delivered an obsolete permission: %v", got)
+	}
 	cmd["command_id"] = uuid.NewString()
 	code, body = e.do(nil, "", "POST", "/coordination/commands", j(cmd), commandBearer(session))
 	e.must(409, code, body, "older answer cannot target replacement")
+	current := read()
+	if len(current) != 1 || current[0].Approval == nil || current[0].ID == items[0].ID || current[0].Approval.RequestID != "request-2" {
+		t.Fatalf("missing replacement: %+v", current)
+	}
+	cmd["command_id"], cmd["request_id"], cmd["action"] = uuid.NewString(), current[0].Approval.RequestID, "deny"
+	code, body = e.do(nil, "", "POST", "/coordination/commands", j(cmd), commandBearer(session))
+	e.must(200, code, body, "deny the current request")
+	if got := poll(); len(got) != 1 || got[0]["request_id"] != "request-2" || got[0]["action"] != "deny" || got[0]["command_id"] != cmd["command_id"] {
+		t.Fatalf("expected only the new denial: %v", got)
+	}
 	status["state"] = "working"
 	sync()
 	if got := read(); len(got) != 0 {
 		t.Fatalf("answered prompt still visible: %+v", got)
+	}
+}
+
+func TestInboxSyncedProjectPrivacyAndExpiry(t *testing.T) {
+	e := setup(t)
+	team, owner := e.newTeam()
+	member, outsider := e.person("member", team), e.person("member", team)
+	repo := registerSharedCoordinationProject(t, e, owner)
+	grantCoordinationProject(t, e, owner, repo, member, true)
+	scope := store.CoordinationProjectScope(team, repo)
+	ctx := context.Background()
+	row := store.Presence{Session: "s", Resource: "agents/s", RepoID: repo,
+		Status: json.RawMessage(`{"state":"waiting_for_you","machine":"Laptop","task":"private task","agent_id":"a","run_id":"r","session_id":"s","generation":"g","request_id":"req","action_digest":"private digest","approval":{"tool":"Bash","summary":"private command"},"results":{"tests":{"ok":false,"command":"private test"}}}`)}
+	if err := e.st.ReplacePresence(ctx, scope, "runner", []store.Presence{row}); err != nil {
+		t.Fatal(err)
+	}
+	read := func(user teammate, want int) []store.InboxItem {
+		t.Helper()
+		code, body := taskCall(e, user.key, "codex:reader", "GET", "/coordination/inbox?repo_id="+repo, nil)
+		e.must(want, code, body, "read synced inbox")
+		if want != 200 {
+			return nil
+		}
+		var result struct{ Items []store.InboxItem }
+		if err := json.Unmarshal(body, &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Items
+	}
+	read(outsider, 403)
+	for _, share := range []bool{true, false} {
+		code, body := taskCall(e, owner.key, "codex:owner", "PUT", "/coordination/projects/"+repo, map[string]any{
+			"canonical_repo": "https://github.com/memrohq/memro.git", "sharing_enabled": true, "share_intents": share,
+		})
+		e.must(200, code, body, "change sharing without another sync")
+		items := read(member, 200)
+		if share {
+			if len(items) != 2 || items[0].Detail != "private command" || len(items[0].Remote) == 0 || items[1].Detail != "private test" {
+				t.Fatalf("missing allowed details: %+v", items)
+			}
+		} else if len(items) != 1 || items[0].Kind != "question" || items[0].Machine != "Laptop" || items[0].Approval != nil || len(items[0].Remote) != 0 || strings.Contains(string(j(items)), "private") {
+			t.Fatalf("expected only the waiting state after opt-out: %+v", items)
+		}
+	}
+	if _, err := e.st.Pool.Exec(ctx, `UPDATE coordination_presence SET updated_at=NOW()-INTERVAL '1 hour' WHERE scope_key=$1 AND machine_id='runner'`, scope); err != nil {
+		t.Fatal(err)
+	}
+	if items := read(member, 200); len(items) != 0 {
+		t.Fatalf("expired presence still shown: %+v", items)
 	}
 }
