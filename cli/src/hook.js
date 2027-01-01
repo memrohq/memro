@@ -1295,9 +1295,15 @@ const PASTED_LINES = 15;
 
 const RELAYED_PROMPT = /^(?:\s*(?:FROM-[A-Z0-9_-]*|TO-[A-Z0-9_-]*|LEAD\b)|[\s\S]{0,160}\b(?:memro send|memro message|herdr agent prompt|wake text|new message is available|messages? from (?:other )?agents via memro)\b)/i;
 
+// A general prohibition like "Never store credentials in plaintext" is a
+// project rule. An opt-out about the message itself must never become one.
+const PRIVATE_REQUEST = /\b(?:off the record|no memory|keep (?:this|it) private|forget (?:this|that)|keep [^.!?\n]*out of (?:my |your )?memory)\b/i;
+const NEGATED_WRITE = /\b(?:don['’]?t|do not|never|must not|should not|avoid)\s+(?:ever\s+)?(?:save|store|remember|record|retain|memorize|persist|log)\b/i;
+const MEMORY_OPT_OUT = new RegExp(NEGATED_WRITE.source +
+  String.raw`\s*(?:$|[.!?,]|(?:this|that|it|these|those|my|our|what|anything|(?:the )?(?:preferences?|prompts?|messages?|conversation|chat|details?))\b|[^.!?\n]*\b(?:in|to|as) (?:a |your )?(?:memory|memro)\b)`, "i");
+
 // The agent already sees the conversation. Only add a constant reminder
 // for a directly stated change, never a second copy of the user's text.
-const NO_SAVE = /\b(?:don['’]?t|do not|never|must not|should not|avoid)\s+(?:ever\s+)?(?:save|store|remember|record|retain|memorize|persist)\b|\b(?:off the record|no memory|keep (?:this|it) private|forget (?:this|that)|out of memory|(?:don['’]?t|do not|never) log (?:this|that|it|my|our))\b/i;
 const DURABLE = /^(?:please\s+)?(?:remember\b|(?:i|we)(?:['’]ve| have)?\s+(?:prefer|decided|chose|switched|moved|changed|no longer|now use|stopped using|replaced|agreed)\b|(?:correction|decision)\s*[:–—]|from now on\b)/i;
 
 export function extractionHint(input) {
@@ -1305,14 +1311,14 @@ export function extractionHint(input) {
   const text = first(input.prompt, input.user_prompt).trim();
   if (!text || text.length > PASTED_LENGTH || text.split("\n").length > PASTED_LINES ||
       text.replace(NOT_TYPED, "") !== text || RELAYED_PROMPT.test(text) || ONE_OFF.test(text) ||
-      /[?？]|^\s*>|```/m.test(text) || NO_SAVE.test(text) || hasSecret(text)) return "";
+      /[?？]|^\s*>|```/m.test(text) || PRIVATE_REQUEST.test(text) || NEGATED_WRITE.test(text) || hasSecret(text)) return "";
   if (!DURABLE.test(text)) return "";
   return "Memro: check recall for the relevant topic. Extract confirmed durable facts separately. Skip unchanged or excluded facts and secrets. Correct only a clear match. Never store this prompt verbatim.";
 }
 
 export function statedRules(prompt = "") {
   const raw = String(prompt);
-  if (raw.length > 300 || RELAYED_PROMPT.test(raw) || NO_SAVE.test(raw) || hasSecret(raw)) return [];
+  if (raw.length > 300 || RELAYED_PROMPT.test(raw) || PRIVATE_REQUEST.test(raw) || MEMORY_OPT_OUT.test(raw) || hasSecret(raw)) return [];
   const typed = raw.replace(NOT_TYPED, "\n");
   if (typed.length > 300 || typed.split("\n").length > PASTED_LINES) return [];
   const sentences = typed.split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);

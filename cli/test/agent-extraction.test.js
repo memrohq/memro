@@ -57,5 +57,10 @@ test("skip wake-ups, forwarded messages, one-offs, pasted text, questions and se
   assert.deepEqual(statedRules("Always choose blue. Do not remember this."), []);
   assert.deepEqual(statedRules("From now on, don't store preferences."), []);
   assert.deepEqual(statedRules("Always use token=synthetic12345"), []);
-  assert.deepEqual(statedRules("Never log passwords."), ["Never log passwords."]);
+  assert.deepEqual(statedRules("Always choose blue, but don't remember this."), []);
+  assert.deepEqual(statedRules("Never store keys in Git and don't save this."), []);
+  for (const rule of ["Never log passwords.", "Never store API keys in the repo.",
+    "Never store credentials in plaintext.", "Never save raw customer data in logs."]) {
+    assert.deepEqual(statedRules(rule), [rule]);
+  }
 });
