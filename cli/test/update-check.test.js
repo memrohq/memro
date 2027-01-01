@@ -28,7 +28,7 @@ test("versions compare by number, and prereleases are never offered", () => {
 
 test("a newer release on npm gives a one-line notice, asking npm at most once a day", async (t) => {
   const { calls, check } = setup(t);
-  assert.match(await check(), /^Memro 0\.1\.21 is available \(you have 0\.1\.20\)\. Update: npx memro-cli@latest doctor$/);
+  assert.match(await check(), /^Memro 0\.1\.21 is available \(you have 0\.1\.20\)\. Update: memro update$/);
   assert.match(await check({ now: 1_000_000 + 60_000 }), /0\.1\.21 is available/, "the cached answer still shows");
   assert.equal(calls.length, 1);
   await check({ now: 1_000_000 + 25 * 3600_000 });

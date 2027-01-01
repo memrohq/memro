@@ -74,6 +74,8 @@ Usage
   memro share --team <id> --project <id> | --topic <name> | --all
                              Preview personal memories, then confirm or undo a batch
   npx memro-cli status       Show the connected account and configured tools
+  memro --version            Show CLI, hooks, coordinator and last known npm release
+  memro update [--check]     Update the global CLI and existing hooks, or just check npm
   npx memro-cli doctor       Check each tool: which config it uses, its key, and
                              whether the Memro server accepts it
   npx memro-cli disconnect   Remove Memro from your tools and forget the key
@@ -2663,6 +2665,11 @@ const UPDATE_NOTICE_COMMANDS = new Set(["connect", "status", "doctor", "agents",
   "remember", "recall", "send", "note", "plan", "release", "rules", "land"]);
 
 export async function main(argv) {
+  // Don't refresh hooks, open the keychain or check the network on a version query.
+  if (["--version", "-v", "update"].includes(argv[0])) {
+    const { updateCommand } = await import("./update.js");
+    return updateCommand(argv, cliVersion());
+  }
   if (argv[0] === "duplicates") return (await import("./duplicates.js")).duplicates(argv.slice(1));
   const opts = parseArgs(argv);
   if (opts.command === "embeddings" && (["status", "rebuild"].includes(opts.args[0]) ||
