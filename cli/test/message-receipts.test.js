@@ -23,7 +23,7 @@ test("offline pickup requires an opted-in, unexpired message and exact recipient
   const msg = { session_id: "codex:sender", resource: "inbox/codex:peer", intent: "review", ttl_seconds: 60 };
   const tracked = post("intent", {...msg, receipt_requested: true});
   const plain = post("intent", msg);
-  const expired = post("intent", {...msg, receipt_requested: true});
+  const expired = post("intent", {...msg, intent: "expires first", receipt_requested: true});
   const ids = [tracked.id, plain.id];
   const acknowledge = routes["POST /coordination/message-receipts"];
   for (const session_id of [null, 5, ["codex:peer"], {}, "", " "]) {
@@ -63,7 +63,7 @@ test("unrelated, untracked and malformed responses never confirm pickup", async 
   const msg = {resource:"inbox/peer",id:"one",receipt_requested:true,received_at:new Date().toISOString()};
   assert.equal(await waitForPickup("peer","one",0.05,async () => [
     {...msg, id:"two"}, {...msg,resource:"inbox/elsewhere"}, {...msg,receipt_requested:false},
-    {...msg,received_at:"invalid"},
+    null, {...msg,received_at:"invalid"}, {...msg,received_at:1}, {...msg,received_at:"1"},
   ]),false);
 });
 
@@ -131,3 +131,56 @@ for (const stage of ["enqueue", "lookup", "poll", "success"]) {
     assert.ok(signal.aborted);
   });
 }
+
+test("offline tracked retries preserve pickup and separate users, inboxes, content and expiry", () => {
+  let now = Date.now();
+  const { routes } = createCoordinator({ now: () => now });
+  const message = { session_id: "codex:sender", resource: "inbox/peer", intent: "review", receipt_requested: true };
+  const post = changes => routes["POST /coordination/intent"]({ ...message, ...changes });
+  const send = changes => post(changes)[1];
+  const first = send({ ttl_seconds: 60 });
+  now += 1000;
+  assert.equal(send().id, first.id);
+  routes["POST /coordination/message-receipts"]({ session_id: "peer", ids: [first.id] });
+  const received = first.received_at;
+  assert.ok(received);
+  now += 61000;
+  const retry = send();
+  assert.equal(retry.id, first.id);
+  assert.equal(retry.received_at, received);
+  assert.equal(routes["GET /coordination/active"]({})[1].intents.length, 1);
+  for (const changes of [{ session_id: "other" }, { resource: "inbox/other" }, { intent: "another" },
+    { receipt_requested: false }]) assert.notEqual(send(changes).id, first.id);
+  for (const session_id of ["user", ""]) assert.notEqual(send({ session_id }).id, send({ session_id }).id);
+  const expired = send({ intent: "expires", ttl_seconds: 60 });
+  now += 60000;
+  assert.notEqual(send({ intent: "expires" }).id, expired.id);
+  now += 478000;
+  assert.notEqual(send().id, first.id);
+  assert.equal(post({ intent: "x".repeat(2001) })[0], 400);
+  assert.equal(post({ session_id: "x".repeat(201) })[0], 400);
+  assert.equal(post({ resource: "inbox/" })[0], 400);
+});
+
+test("only a matching immediate receipt confirms pickup and avoids a second wake", async t => {
+  const previous = process.exitCode;
+  t.after(() => { process.exitCode = previous; });
+  const valid = { id: "one", session: "codex:sender", resource: "inbox/peer", intent: "review",
+    receipt_requested: true, received_at: new Date().toISOString() };
+  let reply, calls = 0;
+  t.mock.method(globalThis, "fetch", async () => { calls++; return Response.json(reply); });
+  for (const patch of [{}, { session_id: "codex:sender", session: undefined }, { session: "other" }, { id: "" },
+    { resource: "inbox/other" }, { intent: "other" }, { receipt_requested: false }, { received_at: "bad" }]) {
+    reply = { ...valid, ...patch };
+    calls = 0;
+    process.exitCode = 0;
+    const lines = [];
+    await send({ api: "http://api", key: "k", args: ["peer", "review"], from: "codex:sender", waitSeconds: 5 },
+      { has: () => false, log: line => lines.push(line) });
+    const ok = patch.session_id === "codex:sender" || !Object.keys(patch).length;
+    assert.equal(process.exitCode, ok ? 0 : 2);
+    assert.equal(calls, 1);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], ok ? /already picked up/ : /unconfirmed/);
+  }
+});

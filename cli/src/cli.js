@@ -574,6 +574,10 @@ async function offlineRequest(route, method, json, signal, headers = {}) {
   if (!OFFLINE_ROUTES.has(route.split("?")[0])) {
     return { ok: false, status: 503, data: { message: "This machine is offline-only (memro connect --offline). Run `npx memro-cli connect` to use an account." } };
   }
+  if (route === "/coordination/intent" && json?.receipt_requested &&
+      (json.intent.length > 2000 || json.session_id.length > 200)) {
+    throw Error("Offline pickup tracking requires a shorter message or sender ID. No message was sent.");
+  }
   const saving = method === "POST" && route === "/memory";
   if (saving && memoryTooLong(json.content)) {
     return { ok: false, status: 400, data: { message: "Content exceeds the 10,000 character limit. Split it into smaller memories." } };
@@ -1860,7 +1864,15 @@ export async function send(opts, { run = execFileSync, has = onPath, log = conso
     const res = budget ? await budget.run(sending) : await sending;
     if (!res || budget?.expired()) throw Error("Send timed out. The message may have been queued. Check before retrying.");
     if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
-    if (budget && res.data?.received_at) return log("The matching earlier message was already picked up. No new delivery was requested.");
+    if (budget && res.data?.received_at != null) {
+      // A duplicate response must describe this exact send. Never wake the
+      // recipient again or report success from an unrelated receipt.
+      const m = res.data;
+      if (isPickup(m, m.id, "inbox/" + to) && (m.session_id ?? m.session) === from && m.intent === message) {
+        return log("The matching earlier message was already picked up. No new delivery was requested.");
+      }
+      return unconfirmed();
+    }
     // For short waits the receiving coordinator can wake its agent. Avoid
     // spending the entire deadline on optional synchronous host commands.
     let status;
@@ -1914,14 +1926,19 @@ export async function waitForPickup(to, id, seconds, read) {
   finally { budget.close(); }
 }
 
+function isPickup(m, id, inbox) {
+  return typeof id === "string" && id.trim() && m?.id === id && m.resource === inbox &&
+    m.receipt_requested === true && typeof m.received_at === "string" &&
+    /^\d{4}-\d{2}-\d{2}T/.test(m.received_at) && Number.isFinite(Date.parse(m.received_at));
+}
+
 async function pollPickup(to, id, budget, read) {
   const inbox = "inbox/" + to;
   const route = "/coordination/active?resource=" + encodeURIComponent(inbox);
   while (!budget.expired()) {
     const messages = await budget.run(read(route, budget.signal).catch(() => []));
     if (budget.expired()) break;
-    if (Array.isArray(messages) && messages.some(m => m.id === id && m.resource === inbox &&
-        m.receipt_requested === true && Number.isFinite(Date.parse(m.received_at)))) return true;
+    if (Array.isArray(messages) && messages.some(m => isPickup(m, id, inbox))) return true;
     await new Promise(done => setTimeout(done, Math.max(0, Math.min(500, budget.remaining()))));
   }
   return false;
