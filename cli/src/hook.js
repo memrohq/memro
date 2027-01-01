@@ -489,6 +489,9 @@ export function prepareLocalHook(parent) {
   forgetLocalCoordinator();
 }
 
+// Prompt, status and inbox work start concurrently. Share discovery only
+// while the same kind of verification is in flight, including on cold start.
+const probes = new Map();
 let localTarget; // this process's answer: { url, token }, or null for the cloud
 export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for tests
 
@@ -530,6 +533,14 @@ function startCoordinator(script) {
 async function localCoordinator(force = false) {
   // Offline (force), a miss is retried on the next call: there is no cloud to use instead.
   if (localTarget !== undefined && (localTarget || !force)) return localTarget;
+  if (probes.has(force)) return probes.get(force);
+  const probe = discoverCoordinator(force).finally(() => probes.delete(force));
+  probes.set(force, probe);
+  return probe;
+}
+
+async function discoverCoordinator(force) {
+  const transport = force ? (await import("./loopback.js")).loopback : fetch;
   const settingsFile = path.join(memroHome(), ".memro", "local.json");
   const settings = () => { try { return JSON.parse(fs.readFileSync(settingsFile, "utf8")); } catch { return {}; } };
   let local = settings();
@@ -544,11 +555,11 @@ async function localCoordinator(force = false) {
   if (!local.enabled && !force) return (localTarget = null);
   const reach = async () => {
     const { port, token, pid } = settings();
-    if (!port || !token) return null;
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) return null;
     const nonce = randomBytes(16).toString("hex");
-    const res = await fetch(`http://127.0.0.1:${port}/health?nonce=${nonce}`, { signal: AbortSignal.timeout(force ? 1000 : 150) }).catch(() => null);
+    const res = await transport(`http://127.0.0.1:${port}/health?nonce=${nonce}`, { redirect: "error", signal: AbortSignal.timeout(force ? 1000 : 150) }).catch(() => null);
     const body = res?.ok ? await res.json().catch(() => null) : null;
-    return body && coordinatorProven(body, token, nonce, pid) ? { url: `http://127.0.0.1:${port}`, token } : null;
+    return body && coordinatorProven(body, token, nonce, pid) ? { url: `http://127.0.0.1:${port}`, token, transport } : null;
   };
   let t = await reach();
   if (!t) {
@@ -584,7 +595,7 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
       headers: { Authorization: `Bearer ${local.token}`, ...(json ? { "Content-Type": "application/json; charset=utf-8" } : {}), ...(session ? { "X-Session-Id": session } : {}) },
       body: json ? JSON.stringify(json) : undefined,
       signal: AbortSignal.timeout(timeoutMs),
-    }, route, json);
+    }, route, json, local.transport);
     return hookReply(res, route, json, true);
   }
   const local = LOCAL_ROUTES.has(route) ? await localCoordinator() : null;

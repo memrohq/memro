@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "../src/child.js";
+import http from "node:http";
 import "../test-support/workspace-env.js";
 
 const home = coordinatorHome(test, "memro-offline-");
@@ -39,6 +40,12 @@ const run = (env, ...args) => new Promise((resolve) => {
 
 test("offline: agents see each other, are warned on the same file and can message, without the network", async (t) => {
   const contacted = [];
+  const request = http.request;
+  t.mock.method(http, "request", (options, callback) => {
+    contacted.push(options.hostname);
+    assert.equal(options.hostname, "127.0.0.1");
+    return request({ ...options, signal: AbortSignal.timeout(10_000) }, callback);
+  });
   const realFetch = globalThis.fetch;
   globalThis.fetch = (url, init) => {
     const host = new URL(String(url)).hostname;

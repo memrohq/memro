@@ -33,11 +33,11 @@ export function pendingOperation(route, body) {
 
 // Trust only a definite rejection. Never print response text or identifiers
 // supplied by the listener. A stale profile can point at another program.
-export async function coordinatorFetch(url, options, route, body) {
+export async function coordinatorFetch(url, options, route, body, send = fetch) {
   const write = options.method === "POST" && route !== "/search" && route !== "/context";
   let res;
   try {
-    res = await fetch(url, { ...options, redirect: "error" });
+    res = await send(url, { ...options, redirect: "error" });
   } catch (error) {
     if (write) throw pendingOperation(route, body);
     throw error;
