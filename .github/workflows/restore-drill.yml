@@ -1,0 +1,43 @@
+name: Database restore drill
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/restore-drill.yml
+      - scripts/restore-drill/**
+      - server/migrations/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  restore:
+    name: Synthetic backup and restore (PostgreSQL ${{ matrix.version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [16, 17]
+    services:
+      postgres:
+        image: pgvector/pgvector:pg${{ matrix.version }}
+        # No host ports. The drill only runs tools inside this job's service.
+        env:
+          POSTGRES_USER: memro
+          POSTGRES_DB: postgres
+          POSTGRES_PASSWORD: disposable-ci-only
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U memro -d postgres"
+          --health-interval 3s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check drill assertions and replay the migrations
+        env:
+          DRILL_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          python3 -m unittest discover -s scripts/restore-drill
+          python3 scripts/restore-drill/postgres.py
