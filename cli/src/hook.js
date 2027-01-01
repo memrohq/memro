@@ -473,7 +473,7 @@ export function loadConfig(env = process.env) {
 // else (rules, search, memory) goes to the cloud.
 const LOCAL_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/events", "/coordination/conflicts/changed"]);
 // Offline (no account), messages stay local too, and nothing else is sent anywhere.
-const OFFLINE_ROUTES = new Set([...LOCAL_ROUTES, "/coordination/intent", "/search", "/memory"]);
+const OFFLINE_ROUTES = new Set([...LOCAL_ROUTES, "/coordination/intent", "/coordination/message-receipts", "/search", "/memory"]);
 const sessionRepoIDs = new Map();
 const sessionRepoNames = new Map();
 const LOCAL_SCRIPT = new URL(import.meta.url.endsWith("memro-hook.mjs") ? "./memro-local.mjs" : "./local.js", import.meta.url);
@@ -596,7 +596,7 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
   }
   // A receipt carries the warning's original scope, even when the hook is
   // now running inside a different project.
-  if (repoID && json && route.startsWith("/coordination/") && !json.repo_id && route !== "/coordination/warning-receipts") {
+  if (repoID && json && route.startsWith("/coordination/") && !json.repo_id && !["/coordination/warning-receipts", "/coordination/message-receipts"].includes(route)) {
     scopedJSON = { ...json, repo_id: repoID, repo_name: sessionRepoNames.get(session) || "" };
     if (Array.isArray(json.events)) scopedJSON.events = json.events.map((event) => event.repo_id ? event : { ...event, repo_id: repoID });
   }
@@ -1609,7 +1609,16 @@ function unread(intents, session, cfg, deferred = []) {
     }
     return fresh;
   }, deferred);
-  if (cfg && !cfg.localOnly && result?.length) reportWarnings(cfg, session, result);
+  if (cfg && result?.length) {
+    if (!cfg.localOnly) reportWarnings(cfg, session, result);
+    // Only after the local seen-file replacement succeeds. This says the
+    // client consumed the inbox entry, never that the agent acted on it.
+    const ids = result.filter(m => m.receipt_requested === true && !m.received_at && m.id).map(m => m.id);
+    for (let i = 0; i < ids.length; i += 50) {
+      const body = { ids: ids.slice(i, i + 50), ...(cfg.localOnly && { session_id: session }) };
+      reports.push(call(cfg, "/coordination/message-receipts", body, session, INBOX_TIMEOUT_MS).catch(() => {}));
+    }
+  }
   return result;
 }
 

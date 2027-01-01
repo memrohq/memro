@@ -122,10 +122,11 @@ Usage
                              Renew, free or permanently consume a reservation
   npx memro-cli unclaim <resource>
                              Let go of a resource you claimed
-  npx memro-cli send <agent> <message> [--urgent]
+  npx memro-cli send <agent> <message> [--urgent] [--wait <seconds>]
                              Message an agent (a name from \`agents\`); Claude Code
                              and Codex read it at the next prompt, tool call or stop;
                              --urgent stops its next tool call so it reads it first
+                             --wait checks for client pickup for 1 to 120 seconds
   npx memro-cli note <text> [--kind decision|question|tried]
                              Add a line to this task's working memory (default:
                              a decision); kept as a project memory when the task ends
@@ -262,6 +263,10 @@ export function parseArgs(argv) {
       opts.importRules = true;
     } else if (a === "--no-instructions") {
       opts.instructions = false;
+    } else if (a === "--wait" && opts.command === "send") {
+      const seconds = argv[++i];
+      if (!/^[1-9]\d{0,2}$/.test(seconds) || Number(seconds) > 120) throw Error("--wait needs 1 to 120 seconds.");
+      opts.waitSeconds = Number(seconds);
     } else if (a === "--urgent" && opts.command === "send") {
       opts.urgent = true;
     } else if (a === "--offline" && (opts.command === "connect" || opts.command === "init")) {
@@ -484,7 +489,7 @@ export function checkURL(url, what) {
   throw new Error(`The ${what} URL must use https:// (plain http is only allowed for localhost): ${url}`);
 }
 
-const OFFLINE_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/intent", "/search", "/memory"]);
+const OFFLINE_ROUTES = new Set(["/coordination/claim", "/coordination/release", "/coordination/handoff", "/coordination/active", "/coordination/intent", "/coordination/message-receipts", "/search", "/memory"]);
 const offline = (creds = loadCredentials()) => creds?.mode === "local" && !process.env.MEMRO_API_KEY;
 // What the saved file says, whatever key the environment holds.
 const savedOffline = () => readCredentials(CREDENTIALS(), false)?.mode === "local";
@@ -541,7 +546,7 @@ async function offlineCoordinator({ installed = false } = {}) {
 /** Offline: coordination routes come from this machine; anything that needs an
  * account says so instead of reaching the network. Sign-in routes still work,
  * so `memro connect` can upgrade the machine. */
-async function offlineRequest(route, method, json) {
+async function offlineRequest(route, method, json, signal) {
   if (!OFFLINE_ROUTES.has(route.split("?")[0])) {
     return { ok: false, status: 503, data: { message: "This machine is offline-only (memro connect --offline). Run `npx memro-cli connect` to use an account." } };
   }
@@ -561,7 +566,7 @@ async function offlineRequest(route, method, json) {
     headers: { Authorization: `Bearer ${target.token}`, ...(json ? { "Content-Type": "application/json" } : {}) },
     body: json ? JSON.stringify(json) : undefined,
     // A durable save may wait on disk. Give it the same budget as local MCP.
-    signal: AbortSignal.timeout(saving ? 30_000 : 3000),
+    signal: signal || AbortSignal.timeout(saving ? 30_000 : 3000),
   }).catch(() => null);
   const data = await res?.json().catch(() => null);
   // The write may have committed before the connection closed. Never retry
@@ -574,7 +579,7 @@ async function offlineRequest(route, method, json) {
 }
 
 async function request(api, route, { method = "GET", json, key, headers = {}, signal, checkout = process.cwd() } = {}) {
-  if (!key && !route.startsWith("/auth/") && offline()) return offlineRequest(route, method, json);
+  if (!key && !route.startsWith("/auth/") && offline()) return offlineRequest(route, method, json, signal);
   const repoID = route.startsWith("/coordination/") ? repoIdentity(checkout) : "";
   if (repoID && route.startsWith("/coordination/active") && !/[?&]repo_id=/.test(route)) {
     route += (route.includes("?") ? "&" : "?") + "repo_id=" + encodeURIComponent(repoID);
@@ -1802,22 +1807,51 @@ export async function send(opts, { run = execFileSync, has = onPath, log = conso
   const [to, ...words] = opts.args;
   // An urgent message stops the agent at its next tool call (#366).
   const message = (opts.urgent ? "URGENT: " : "") + words.join(" ").trim();
-  if (!to || !words.join(" ").trim()) throw new Error("Usage: npx memro-cli send <agent> <message> [--urgent]  (names from `npx memro-cli agents`)");
+  if (!to || !words.join(" ").trim()) throw new Error("Usage: npx memro-cli send <agent> <message> [--urgent] [--wait <seconds>]  (names from `npx memro-cli agents`)");
   const { api, key } = account(opts);
   const res = await request(api, "/coordination/intent", {
     method: "POST",
     key,
-    json: { resource: `inbox/${to}`, intent: message, session_id: senderOf(opts.from, opts.env), ttl_seconds: 7200 },
+    json: { resource: `inbox/${to}`, intent: message, session_id: senderOf(opts.from, opts.env), ttl_seconds: 7200,
+      ...(opts.waitSeconds && { receipt_requested: true }) },
   });
   if (!res.ok) throw new Error(`Couldn't send: ${res.data?.message || res.status}`);
+  if (opts.waitSeconds && res.data?.received_at) {
+    return log("The matching earlier message was already picked up. No new delivery was requested.");
+  }
   // The intent is already queued even if the optional wake lookup fails.
   const status = await agentStatus(api, key, to).catch(() => null);
   const herdr = promptHerdr(status, to, run, has);
-  if (herdr.woke) return log(`Sent to ${to}, and woke it in its verified herdr workspace.`);
-  const app = promptApp(status, run, has);
-  if (app) return log(`Sent to ${to}, and woke it in its ${app}.`);
+  const app = herdr.woke ? "" : promptApp(status, run, has);
   const detail = herdrOf(status?.reason) ? ` Herdr: ${herdr.reason}.` : "";
-  log(`Queued: waiting for ${to} to check its inbox (expires in 2 hours).${detail}`);
+  if (herdr.woke) log(`Sent to ${to}, and woke it in its verified herdr workspace.`);
+  else if (app) log(`Sent to ${to}, and woke it in its ${app}.`);
+  else log(`Queued: waiting for ${to} to check its inbox (expires in 2 hours).${detail}`);
+  if (!opts.waitSeconds) return;
+  const confirmed = res.data?.receipt_requested === true && res.data.id &&
+    await waitForPickup(to, res.data.id, opts.waitSeconds, async (route, signal) => {
+      const snapshot = await request(api, route, { key, signal });
+      return snapshot.ok ? snapshot.data?.intents : [];
+    });
+  if (confirmed) return log("The receiving client picked up the message. Work may still be pending.");
+  log("Pickup unconfirmed. The client may be offline or lack receipt support. Avoid resending automatically.");
+  process.exitCode = 2;
+}
+
+// Poll only the target inbox and never retry the send, even on a timeout.
+export async function waitForPickup(to, id, seconds, read) {
+  const inbox = "inbox/" + to;
+  const route = "/coordination/active?resource=" + encodeURIComponent(inbox);
+  const until = performance.now() + seconds * 1000;
+  while (performance.now() < until) {
+    const remaining = Math.max(1, Math.ceil(until - performance.now()));
+    const messages = await read(route, AbortSignal.timeout(Math.min(3000, remaining))).catch(() => []);
+    if (Array.isArray(messages) && messages.some(m => m.id === id && m.resource === inbox &&
+        m.receipt_requested === true && Number.isFinite(Date.parse(m.received_at)))) return true;
+    const delay = Math.min(1000, until - performance.now());
+    if (delay > 0) await new Promise(done => setTimeout(done, delay));
+  }
+  return false;
 }
 
 async function plan(opts) {

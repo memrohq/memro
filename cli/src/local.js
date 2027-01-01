@@ -610,17 +610,27 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     };
   }
 
-  function intent({ resource, intent: text, session_id: from = "", ttl_seconds: ttl = 7200 }) {
+  function intent({ resource, intent: text, session_id: from = "", ttl_seconds: ttl = 7200, receipt_requested }) {
     if (typeof resource !== "string" || !resource || typeof text !== "string" || !text.trim()) return [400, "resource and intent are required"];
     const at = now();
     const message = { id: crypto.randomUUID(), resource, intent: text.slice(0, 2000), session_id: String(from).slice(0, 200),
       created_at: new Date(at).toISOString(), expires_at: new Date(at + Math.min(Math.max(Number(ttl) || 7200, 60), 86400) * 1000).toISOString() };
+    if (receipt_requested === true && resource.startsWith("inbox/")) message.receipt_requested = true;
     localIntents = [...localIntents, message].slice(-500);
     return [200, message];
   }
 
   const routes = {
     "POST /coordination/intent": intent,
+    "POST /coordination/message-receipts": ({ ids, session_id }) => {
+      if (!Array.isArray(ids) || !ids.length || ids.length > 50 || !session_id) return [400, "Invalid receipt"];
+      const at = now();
+      for (const m of localIntents) {
+        if (m.resource === "inbox/" + session_id && m.receipt_requested && !m.received_at &&
+            Date.parse(m.expires_at) > at && ids.includes(m.id)) m.received_at = iso(at);
+      }
+      return [200, {}];
+    },
     "POST /coordination/claim": claim,
     "POST /coordination/release": release,
     "POST /coordination/handoff": handoff,

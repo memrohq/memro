@@ -92,6 +92,15 @@ Keep this terminal open. After the task finishes, a message to the printed
 session ID can start another turn. Ctrl+C ends the listener. A plain shell
 opened separately does not give Memro permission to type into it.
 
+To wait up to 30 seconds for the receiving client to pick up a message, run
+`memro send <session-id> "Please review the changes" --wait 30`. The supported
+range is 1 to 120 seconds. A receipt confirms client pickup only. A person
+may still need to review or approve the work. If pickup is unconfirmed, the
+command exits with status 2 and leaves the message queued. An older client or
+server may deliver the message without returning a receipt. Check before
+sending again. Without `--wait`, the sender returns immediately after queuing
+and attempting a wake.
+
 For other tools, this source build supports a trusted local JavaScript adapter.
 Run `memro listen --adapter ./adapter.mjs` with an adapter you have reviewed.
 The module runs with your user privileges. Export an async function named

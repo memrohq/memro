@@ -709,6 +709,20 @@ Coordination requests and synced rows with a registered `repo_id` use that
 project's scope and require project membership. Requests and rows without
 `repo_id` remain in the team scope.
 
+### 🔒 `POST /coordination/message-receipts`
+
+Set `receipt_requested` to true on an inbox intent to opt in. After picking up
+a message, the receiving client posts `{"ids":["<message UUID>"]}` with its
+`X-Session-Id`. Send 1–50 IDs per request. The server returns 204 and
+records the first receipt only for active messages addressed to this session
+in this account or team. It ignores unmatched and repeated IDs.
+
+Check `received_at` on the matching ID in `GET /coordination/active?resource=inbox/<session>`.
+The timestamp disappears with the message. A missing receipt is inconclusive
+when clients are offline or running an older release. A shared credential can
+declare a session name. Never use pickup as identity verification, permission
+to proceed, or proof that work was completed.
+
 ### 🔒 `POST /coordination/warning-receipts`
 
 When a hook marks a conflict notice with `warning_pending: true` as seen,
