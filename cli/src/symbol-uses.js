@@ -183,7 +183,9 @@ export function references(t, lang, file, patch, deadline) {
       if (!kind) return;
     }
     const row = { file, name, kind, line: line[at] + 1, spec, lang, owner, named };
-    rows.set(JSON.stringify([row.line, name, kind, spec, owner]), row);
+    // A default binding and a named alias can share a line and spelling
+    // but only the named binding follows a re-export.
+    rows.set(JSON.stringify([row.line, name, kind, spec, owner, named]), row);
   }
   const { bindings, skip } = imports(t, lang, changed, emit, deadline);
   const local = locals(t, lang, skip, bindings, deadline);

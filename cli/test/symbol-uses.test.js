@@ -189,3 +189,22 @@ test("named re-exports resolve a changed caller against the committed module onl
     { file: "session.ts", line: 2, name: "login", kind: "call", defined_in: "auth/login.ts" },
   ]);
 });
+
+test("same-line named and default uses retain both destinations in either order", async t => {
+  const { cwd, write, commit } = fixture(t);
+  write("rates.js", "export function price(n) { return n; }");
+  write("index.js", "export default function quote(n) { return n; }\nexport {price as quote} from './rates.js';");
+  const bindings = "import quote, {quote as namedQuote} from './index.js';\n";
+  write("caller.js", bindings);
+  const mergeBase = commit("import both");
+  for (const line of ["namedQuote(1); quote(2);", "quote(2); namedQuote(1);"]) {
+    await t.test(line, async () => {
+      write("caller.js", bindings + line);
+      const head = commit(line);
+      const rows = await usedSymbols(cwd, { mergeBase, head, budgetMs: 5000 });
+      assert.deepEqual(rows.map(r => [r.name, r.defined_in]).sort(), [
+        ["price", "rates.js"], ["quote", "index.js"],
+      ], line);
+    });
+  }
+});
