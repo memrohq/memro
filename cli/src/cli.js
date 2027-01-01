@@ -30,7 +30,7 @@ import { sshCommand } from "./ssh.js";
 import { connectSSH } from "./ssh-setup.js";
 import { landTestCommand, runLandChecks } from "./landtest.js";
 import { landDone, landCheckContext } from "./landdone.js";
-import { githubPRState, syncTaskPRs, taskCommand } from "./tasks.js";
+import { githubPRState, normalizeTaskPaths, overlapLines, syncTaskPRs, taskCommand } from "./tasks.js";
 import { answer, askLine, login, personToken } from "./person.js";
 import { summaryLines } from "./summary.js";
 import { skillsCommand } from "./skills.js";
@@ -176,8 +176,8 @@ Usage
                              idle and take the next memro send as a new turn;
                              -- <flags>: the agent's own)
   npx memro-cli task add "<title>" --repo <repo> [--base <branch|commit>] --brief <text|@file> [--after <id|pr:repo#n>]
-                             [--assign <session|any:codex|any:claude>] [--review human|agent|none]
-                             [--reviewer <session>] [--machine <hostname|workspace:id>]
+                             [--paths a,b] [--assign <session|person:UUID|any:codex|any:claude>] [--review human|agent|none]
+                             [--reviewer <user-UUID>] [--machine <hostname|workspace:id>]
                              [--test <command>] [--requires-tool codex|claude]
                              [--requires-repo <repo>] [--requires-can-commit]
   npx memro-cli task new "<title>" --brief "<text>" --paths a,b [--repo <repo>] [--assignee <x>] [--machine <name>] [--anyway]
@@ -368,26 +368,6 @@ export function parseArgs(argv) {
   opts.scope = projectFlag ? "project" : (scopeFlagValue || "user");
   opts.api = checkURL((opts.api || process.env.MEMRO_API_URL || ENVIRONMENTS.prod).replace(/\/+$/, ""), "API");
   return opts;
-}
-
-function normalizeTaskPaths(value, repo) {
-  return [...new Set(String(value || "").split(",").map((entry) => {
-    let normalized = entry.trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
-    normalized = normalized.replace(/\/+/g, "/");
-    if (repo && normalized.startsWith(`${repo}/`)) normalized = normalized.slice(repo.length + 1);
-    return normalized;
-  }).filter(Boolean))];
-}
-
-function overlapLines(overlaps = []) {
-  return overlaps.map((item) => {
-    const actor = item.id || (item.kind === "task" ? "Another task" : "Another agent");
-    const machine = item.machine ? ` on ${item.machine}` : "";
-    const branch = item.branch ? ` (branch ${item.branch})` : "";
-    const title = item.title ? `'${item.title}'` : "other work";
-    const shares = item.shared_paths?.length ? ` — shares ${item.shared_paths.join(", ")}` : " — similar title";
-    return `${actor}${machine}${branch} is already doing ${title}${shares}`;
-  });
 }
 
 export function taskListText(result) {

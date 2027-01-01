@@ -444,3 +444,48 @@ test("only a confirmed ready named assignment nudges a verified idle pane", asyn
   assert.equal(prompts.length,2);
   assert.deepEqual(await issue(args,task,async()=>{throw Error("offline");}),task);
 });
+
+test("task add sends scoped paths, an owner, dependencies and a review together", async () => {
+  const owner = "person:22222222-2222-4222-8222-222222222222";
+  const requests = [];
+  await taskCommand(["add", "Verify credentials", "--paths", "./shop/auth\\password.ts,auth/password.ts",
+    "--repo", "shop", "--brief", "Reject a wrong password", "--paths", "tests/password/",
+    "--assign", owner, "--after", "tsk_contract", "--review", "human"], {
+    api: "https://memro.test", key: "fake", out: () => {},
+    fetchImpl: async (url, init) => {
+      requests.push(JSON.parse(init.body));
+      return Response.json({ id: "tsk_verify", assignee: owner, state: "queued" });
+    },
+  });
+  assert.equal(requests.length, 1);
+  const [body] = requests;
+  assert.deepEqual(body.paths, ["auth/password.ts", "tests/password"]);
+  assert.equal(body.assignee, owner);
+  assert.equal(body.review, "human");
+  assert.deepEqual(body.after, ["tsk_contract"]);
+  assert.equal(body.allow_duplicate, undefined);
+});
+
+test("task add identifies the overlapping ticket without retrying or waking a worker", async () => {
+  let calls = 0, wakes = 0;
+  await assert.rejects(taskCommand(["add", "Sign-in view", "--repo", "shop", "--paths", "web/login",
+    "--brief", "Build the form", "--assign", "codex:worker", "--base", "main"], {
+    api: "https://memro.test", key: "fake", onAssigned: () => wakes++,
+    fetchImpl: async () => {
+      calls++;
+      return Response.json({ error: "possible duplicate work", overlaps: [
+        { kind: "task", id: "tsk_ui", title: "\x1b[32mLogin\x1b[0m\nform", shared_paths: ["web/login"] },
+      ] }, { status: 409 });
+    },
+  }), /tsk_ui.*Login form.*web\/login/);
+  assert.equal(calls, 1);
+  assert.equal(wakes, 0);
+});
+
+test("task add rejects empty or outside paths before sending a ticket", async () => {
+  for (const path of [", ,", "/private/notes", "C:\\outside", "../outside", "src/../outside", "shop/.."]) {
+    await assert.rejects(taskCommand(["add", "Login", "--repo", "shop", "--brief", "Form", "--paths", path], {
+      api: "https://memro.test", key: "fake", fetchImpl: () => assert.fail("unexpected request"),
+    }), /--paths needs/);
+  }
+});
