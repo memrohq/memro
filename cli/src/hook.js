@@ -491,6 +491,40 @@ export function prepareLocalHook(parent) {
 let localTarget; // this process's answer: { url, token }, or null for the cloud
 export const forgetLocalCoordinator = () => { localTarget = undefined; }; // for tests
 
+// On Windows a detached Node child can inherit Codex's pipe handles even
+// with ignored stdio. Codex then waits for EOF until it kills the coordinator
+// at the hook deadline. Start-Process launches it with independent handles.
+export function windowsLaunchCode(err) {
+  if (err?.killed || err?.code === "ETIMEDOUT") return "timeout";
+  if (["ENOENT", "EACCES", "EPERM"].includes(err?.code)) return err.code;
+  return Number.isInteger(err?.code) ? "exit-" + err.code : "unknown";
+}
+
+let windowsLaunch;
+function startCoordinator(script) {
+  if (process.platform !== "win32") {
+    const child = spawn(process.execPath, [script], { detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+    return;
+  }
+  // Several requests can discover a cold coordinator in the same hook.
+  // Pass paths as data, including when the user profile contains spaces.
+  const shell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const command = `Start-Process -ErrorAction Stop -WindowStyle Hidden -FilePath $env:MEMRO_NODE_EXE -ArgumentList ('"' + $env:MEMRO_LOCAL_SCRIPT + '"')`;
+  return windowsLaunch ??= new Promise((resolve) => {
+    execFile(shell, ["-NoProfile", "-NonInteractive", "-Command", command], {
+      // Don't keep the checkout or the hook installation directory locked.
+      cwd: path.parse(script).root, timeout: 2000,
+      env: { ...process.env, MEMRO_HOME: memroHome(), MEMRO_NODE_EXE: process.execPath, MEMRO_LOCAL_SCRIPT: script },
+    }, (err) => {
+      // Never log the command, environment, script paths or PowerShell output.
+      if (err) log({ outcome: "coordinator-launch-failed", code: windowsLaunchCode(err) }, true);
+      resolve(!err);
+    });
+  }).finally(() => { windowsLaunch = undefined; });
+}
+
 /** The local coordinator when `memro local on` enabled it, started on demand. */
 async function localCoordinator(force = false) {
   // Offline (force), a miss is retried on the next call: there is no cloud to use instead.
@@ -517,22 +551,24 @@ async function localCoordinator(force = false) {
   };
   let t = await reach();
   if (!t) {
+    let windowsStarted = false;
     try {
       const script = fileURLToPath(LOCAL_SCRIPT);
       // Another CLI may still be replacing the installed modules. Let that
       // install finish before starting the coordinator from its new runtime.
-      if (!installingHooks(path.dirname(script))) {
-        const child = spawn(process.execPath, [script], { detached: true, stdio: "ignore" });
-        child.on("error", () => {});
-        child.unref();
-      }
-    } catch { /* fall back to the cloud */ }
+      if (!installingHooks(path.dirname(script))) windowsStarted = await startCoordinator(script);
+    } catch (err) {
+      if (process.platform === "win32") log({ outcome: "coordinator-launch-failed", code: windowsLaunchCode(err) }, true);
+    }
     // shortcut: if it doesn't come up quickly this call goes to the cloud, so
     // claims made meanwhile live in two places until both expire.
-    for (let i = 0; i < 2 && !t; i++) {
+    // Start-Process returns before Node has opened the local store.
+    const readyBy = performance.now() + (windowsStarted ? 1000 : 200);
+    do {
       await new Promise((done) => setTimeout(done, 100));
       t = await reach();
-    }
+    } while (!t && performance.now() < readyBy);
+    if (!t && windowsStarted) log({ outcome: "coordinator-readiness-timeout" }, true);
   }
   return (localTarget = t);
 }
