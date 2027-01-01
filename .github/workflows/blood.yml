@@ -175,6 +175,7 @@ jobs:
           export MEMRO_BLOOD_TEST_BINARY="$RUNNER_TEMP/memro-blood$ext"
           export MEMRO_LOAD_AGENT="$RUNNER_TEMP/load-agent$ext"
           (cd blood/load && blood pkg fetch && blood --frozen build --release -o "$MEMRO_LOAD_AGENT")
+          node --test --test-timeout=12000 blood/load/retry.test.mjs
           node blood/load/run.mjs
       - name: Check the small-device fixture on hosted Linux arm64
         if: matrix.os == 'ubuntu-24.04-arm'
