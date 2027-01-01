@@ -3,6 +3,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+import { windowsLaunchCode } from "../src/hook.js";
 import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -11,6 +13,14 @@ import { spawn } from "../src/child.js";
 import { installHookFiles } from "../src/clients.js";
 import { sqliteAvailable } from "../src/light-store.js";
 import "../test-support/workspace-env.js";
+
+test("Windows launch diagnostics keep only a bounded failure category", () => {
+  assert.equal(windowsLaunchCode({ killed: true, code: 1 }), "timeout");
+  assert.equal(windowsLaunchCode({ code: "ENOENT", message: "private" }), "ENOENT");
+  assert.equal(windowsLaunchCode({ code: "EPERM" }), "EPERM");
+  assert.equal(windowsLaunchCode({ code: 1, stderr: "private" }), "exit-1");
+  assert.equal(windowsLaunchCode({ code: "private" }), "unknown");
+});
 
 test("a Windows cold start closes the Codex hook pipes while the coordinator stays available", {
   skip: process.platform !== "win32" || !sqliteAvailable(),
@@ -21,7 +31,19 @@ test("a Windows cold start closes the Codex hook pipes while the coordinator sta
   const settings = path.join(dir, "local.json");
   t.after(async () => {
     // The coordinator observes removal of its registration and releases SQLite.
+    const pid = fs.existsSync(settings) && JSON.parse(fs.readFileSync(settings, "utf8")).pid;
     fs.rmSync(settings, { force: true });
+    if (Number.isSafeInteger(pid) && pid > 1) {
+      const deadline = Date.now() + 10000;
+      while (true) {
+        try { process.kill(pid, 0); } catch (err) {
+          if (err.code === "ESRCH") break;
+          throw err;
+        }
+        assert.ok(Date.now() < deadline, "coordinator did not exit after registration was removed");
+        await delay(100);
+      }
+    }
     await fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10 });
   });
   installHookFiles(hooks);
