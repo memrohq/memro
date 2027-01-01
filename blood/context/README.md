@@ -35,7 +35,8 @@ to restore normal recall. The CLI's explicit history search is unchanged.
 The selector examines up to 20 scoped search hits, in order. A note must
 match one term for a one-term query, two for two to four terms, and three
 for longer queries. Each standalone number in the task must match. For
-numbered batches, “clips” and “videos” can refer to the same artifact.
+a count followed by “clips” or “videos”, optionally with one modifier,
+the two plural nouns can match. Singular “clip” stays literal in CSS queries.
 English negations usually suppress the batch. A request like “verify login
 without creating a session” can use a note ending in “before creating a
 session” when its preceding text matches the task. The selector compares

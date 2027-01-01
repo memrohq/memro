@@ -31,6 +31,12 @@ const cases = [
   ["literal coding term", "Clip path", [
     decision("Clip path sets the visible area."), decision("Video path is /tmp"),
   ], ["active", "unrelated"]],
+  ["an issue number is not a video count", "Fix clip-path #500", [
+    decision("Video for #500 is in the launch folder."), decision("Use clip-path for #500."),
+  ], ["unrelated", "active"]],
+  ["a numbered CSS issue is not a batch", "Find 500 videos", [
+    decision("Fix clip-path #500"), decision("500 preview clips are ready."),
+  ], ["unrelated", "active"]],
   ["quantity and artifact alias", "Where are the 500 videos for X?", [
     decision("The 500 promo clips are in Documents/Memro Films."),
     decision("The 50 promo clips for X are elsewhere."),
@@ -91,6 +97,7 @@ test("only active content reaches MCP, without raw private, shadow or metadata f
 // sides. Give the distractions the same audience so policy cannot mask a miss.
 async function checkTaskSwitch(save, configure, readers) {
   const examples = [
+    ["Fix clip-path #500", "Use clip-path for #500.", "Video for #500 is in the launch folder."],
     ["Fix Memro graph on the Try page", "The Try page renders the Memro graph locally.", "The Memro graph launch video is in the videos folder."],
     ["Where are the 500 videos for X?", "The 500 promo clips are in Documents/Memro Films.", "The 50 promo clips for X are elsewhere."],
     ["How do we verify login without creating a session?", "Login must verify the password before creating a session.", "Verify login by creating a session."],

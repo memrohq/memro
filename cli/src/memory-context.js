@@ -8,7 +8,7 @@ import { fitRecallBudget } from "./recall-budget.js";
 const wordsOf = text => text.toLowerCase().replace(/['’]/g, "").match(/[\p{L}\p{N}]+/gu) || [];
 const tokens = text => new Set(wordsOf(text));
 const quantities = /^[0-9]+$/;
-const videoTerms = tokens("clip clips video videos");
+const videoTerms = tokens("clips videos");
 const filler = tokens("a an the and or in on of to by for from with about can we i me my our please do does you how when where what why is are it this that build make create add show tell use");
 const negative = tokens("never not no dont without skip exclude avoid");
 const permitted = new Set(["fact", "private", "public"]);
@@ -19,8 +19,11 @@ export function planContext({ query, project, audience, notes }) {
   const cut = words.indexOf("without");
   const task = cut < 0 ? words : words.slice(0, cut);
   const numbers = task.filter(word => quantities.test(word));
-  // Keep "clip" literal in ordinary coding questions such as "clip path".
-  const subject = word => numbers.length && videoTerms.has(word) ? "video" : word;
+  // A quantity precedes a plural artifact, optionally with one modifier
+  // ("500 promo clips"). Keep singular terms and trailing issue IDs literal.
+  const batch = task.some((word, i) => videoTerms.has(word) &&
+    (quantities.test(task[i - 1]) || quantities.test(task[i - 2])));
+  const subject = word => batch && videoTerms.has(word) ? "videos" : word;
   const wanted = [...new Set(task.filter(word => !filler.has(word) && !negative.has(word)).map(subject))];
   const required = wanted.length >= 5 ? 3 : Math.min(2, wanted.length);
   // A narrow exception for a prerequisite. Only accept a note whose final

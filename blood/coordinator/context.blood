@@ -30,7 +30,7 @@ priv fn context_tokens(text: str) -> Set<str> {
 }
 
 priv fn context_subject(word: str, counted: bool) -> str {
-    if counted && (word == "clip" || word == "clips" || word == "videos") { return "video" }
+    if counted && word == "clips" { return "videos" }
     word.clone()
 }
 
@@ -50,7 +50,9 @@ priv fn plan_context(req: ContextRequest) -> Vec<str> {
         let word = words[i]
         if negative.contains(word) { negatives += 1 }
         if word == "without" { cut = i }
-        if i < cut && context_number(word) { counted = true }
+        // Only plural batches such as "500 promo clips", never "clip-path #500".
+        if i < cut && (word == "clips" || word == "videos") &&
+            ((i >= 1 && context_number(words[i-1])) || (i >= 2 && context_number(words[i-2]))) { counted = true }
     }
     let wanted: Set<str> = Set.new()
     for i in 0..cut {
