@@ -82,42 +82,52 @@ test("pickup discards late confirmations and cancels a stalled read", {timeout: 
 });
 
 for (const stage of ["enqueue", "lookup", "poll", "success"]) {
-  test("send --wait uses a single deadline and one POST at " + stage, {timeout: 6000}, async t => {
+  test("send --wait uses a single deadline and one POST at " + stage, { timeout: 15000 }, async t => {
     const previous = process.exitCode;
     t.after(() => { process.exitCode = previous; });
-    let posts = 0, signal;
-    const output = [];
+    // Drive both clocks explicitly. A busy Windows runner can spend longer
+    // than the entire short-wait budget just starting the first request.
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const waitSeconds = stage === "lookup" ? 2 : 1;
+    const calls = [], output = [];
     const msg = { id: "one", resource: "inbox/peer", receipt_requested: true };
     t.mock.method(globalThis, "fetch", async (url, opts) => {
-      if (opts.method === "POST") {
-        posts++;
-        signal = opts.signal;
-        assert.equal(JSON.parse(opts.body).session_id, "codex:sender");
-        if (stage === "enqueue") return new Promise(() => {});
-        return Response.json(msg);
+      const phase = opts.method === "POST" ? "enqueue" : url.includes("agents%2F") ? "lookup" : "poll";
+      calls.push({ phase, opts });
+      if (phase === stage) {
+        now = waitSeconds * 1000;
+        t.mock.timers.tick(now);
+        return new Promise(() => {});
       }
-      assert.equal(opts.signal, signal);
-      if (url.includes("agents%2F")) return new Promise(() => {});
-      assert.equal(opts.headers["X-Session-Id"], "codex:sender");
-      if (stage === "poll") return new Promise(() => {});
-      return Response.json({intents:[{...msg,received_at:new Date().toISOString()}]});
+      if (phase === "enqueue") return Response.json(msg);
+      return Response.json({ intents: [{ ...msg, received_at: new Date().toISOString() }] });
     });
-    const start = performance.now();
-    const pending = send({api:"http://api", key:"k", args:["peer","hello"], from:"codex:sender",
-      waitSeconds:stage === "lookup" ? 2 : 0.4}, {has:() => false, log:line => output.push(line)});
+    const pending = send({ api: "http://api", key: "k", args: ["peer", "hello"], from: "codex:sender",
+      waitSeconds }, { has: () => false, log: line => output.push(line) });
     if (stage === "enqueue") {
       await assert.rejects(pending, /may have been queued/);
       assert.deepEqual(output, []);
     } else {
       await pending;
-      if (stage === "success") assert.match(output.at(-1), /picked up/);
-      else {
+      if (stage === "success") {
+        assert.equal(now, 0);
+        assert.equal(process.exitCode, previous);
+        assert.match(output.at(-1), /picked up/);
+      } else {
         assert.equal(process.exitCode, 2);
         assert.match(output.at(-1), /unconfirmed/);
       }
     }
-    assert.equal(posts, 1);
+    const expected = stage === "enqueue" ? ["enqueue"] : ["enqueue", stage === "lookup" ? "lookup" : "poll"];
+    assert.deepEqual(calls.map(c => c.phase), expected);
+    const { signal, body } = calls[0].opts;
+    assert.equal(JSON.parse(body).session_id, "codex:sender");
+    for (const { phase, opts } of calls) {
+      assert.equal(opts.signal, signal);
+      if (phase === "poll") assert.equal(opts.headers["X-Session-Id"], "codex:sender");
+    }
     assert.ok(signal.aborted);
-    assert.ok(performance.now() - start < (stage === "lookup" ? 3500 : 1900));
   });
 }
