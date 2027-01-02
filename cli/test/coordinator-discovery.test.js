@@ -1,6 +1,7 @@
 // Copyright 2027 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { createHmac } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -36,7 +37,11 @@ function fixture(t, mode) {
     // A sandbox that won't launch a daemon. The CLI and MCP entry
     // points themselves are started by the real Node executable.
     if (process.argv[2] !== "connect") process.execPath = require("node:path").join(__dirname, "no-node");
+    // Bound discovery itself independently of Node startup and the
+    // rest of doctor, which may be slow on shared Windows runners.
+    let probes = 0;
     global.fetch = async (url, { signal, headers }) => {
+      if (++probes > (mode === "timeout" || mode === "dead" || mode === "reused" ? 2 : 1)) process.exit(93);
       if (!url.startsWith("http://127.0.0.1:49001/health") || headers?.Authorization) process.exit(91);
       if (mode === "timeout") await new Promise((_, reject) => {
         const timer = setTimeout(() => process.exit(92), 3000);
@@ -47,7 +52,7 @@ function fixture(t, mode) {
   `);
   function run(args, input = "") {
     const r = spawnSync(process.execPath, ["--require", preload, ...args],
-      { env, cwd: home, encoding: "utf8", timeout: 6500, input });
+      { env, cwd: home, encoding: "utf8", timeout: 15000, input });
     assert.ifError(r.error);
     return r;
   }
@@ -56,21 +61,21 @@ function fixture(t, mode) {
   const file = path.join(root, "local.json");
   if (mode === "missing") fs.unlinkSync(file);
   else fs.writeFileSync(file, JSON.stringify({ enabled: true, pid: 12345, port: 49001, token: "fixture-only" }));
-  if (!["dead", "missing"].includes(mode)) release = acquireWriter(root);
+  if (!["dead", "missing", "reused"].includes(mode)) release = acquireWriter(root);
   return { run, mcp: path.join(root, "hooks", "memro-mcp.mjs") };
 }
 
-for (const mode of ["missing", "dead", "refused", "denied", "timeout"]) {
+for (const mode of ["missing", "dead", "reused", "refused", "denied", "timeout"]) {
   test("offline discovery: " + mode + " reaches MCP, agents, agent list and doctor", t => {
     const { run, mcp } = fixture(t, mode);
-    const stopped = mode === "dead" || mode === "missing";
+    const stopped = ["missing", "dead", "reused"].includes(mode);
     const call = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "recall", arguments: { query: "hello" } } });
     const response = run([mcp], call + "\n");
     assert.equal(response.status, 0, response.stderr);
     const { result } = JSON.parse(response.stdout);
     assert.equal(result.isError, true);
     const message = result.content[0].text;
-    assert.match(message, stopped ? /not running.*memro local on/i : /running.*unreachable.*127\.0\.0\.1:49001/i);
+    assert.match(message, stopped ? /not running.*memro doctor/i : /running.*unreachable.*127\.0\.0\.1:49001/i);
     for (const args of [["agents"], ["agent", "list"], ["doctor"]]) {
       const r = run([bin, ...args]);
       const text = r.stdout + r.stderr;
@@ -81,12 +86,11 @@ for (const mode of ["missing", "dead", "refused", "denied", "timeout"]) {
   });
 }
 
-test("a cold coordinator can take six seconds to register", async t => {
+function temporaryProfile(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro slow launch "));
   const root = path.join(home, ".memro");
   fs.mkdirSync(root);
   const file = path.join(root, "local.json");
-  const script = path.join(home, "delayed.cjs");
   const before = process.env.MEMRO_HOME;
   process.env.MEMRO_HOME = home;
   t.after(() => {
@@ -94,6 +98,12 @@ test("a cold coordinator can take six seconds to register", async t => {
     else process.env.MEMRO_HOME = before;
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
   });
+  return { home, file };
+}
+
+test("a cold coordinator can take six seconds to register", async t => {
+  const { home, file } = temporaryProfile(t);
+  const script = path.join(home, "delayed.cjs");
   fs.writeFileSync(script, `
     setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(file)},
       JSON.stringify({ pid: process.pid, port: 49002, token: "fixture" })), 6000);
@@ -104,4 +114,51 @@ test("a cold coordinator can take six seconds to register", async t => {
   });
   const result = await discoverCoordinator(() => script, { verify: false });
   assert.equal(result.port, 49002);
+});
+
+test("a busy listener gets a second health probe before a sandbox diagnosis", async t => {
+  const { file } = temporaryProfile(t);
+  const release = acquireWriter(path.dirname(file));
+  try {
+    fs.writeFileSync(file, JSON.stringify({ pid: process.pid, port: 49001, token: "fixture" }));
+    let probes = 0;
+    t.mock.method(globalThis, "fetch", async (url, { signal }) => {
+      probes++;
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 1100);
+        signal.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); });
+      });
+      return Response.json({ ok: true });
+    });
+    const target = await discoverCoordinator(() => assert.fail("unexpected restart"), { verify: false });
+    assert.equal(target.port, 49001);
+    assert.equal(probes, 2);
+  } finally { release(); }
+});
+
+test("a stale listener cannot block an explicit port override or receive the token", async t => {
+  const { home, file } = temporaryProfile(t);
+  const previous = process.env.MEMRO_LOCAL_PORT;
+  process.env.MEMRO_LOCAL_PORT = "49002";
+  t.after(() => {
+    if (previous === undefined) delete process.env.MEMRO_LOCAL_PORT;
+    else process.env.MEMRO_LOCAL_PORT = previous;
+  });
+  fs.writeFileSync(file, JSON.stringify({ port: 49001, token: "fixture" }));
+  const script = path.join(home, "replace.cjs");
+  fs.writeFileSync(script, `
+    setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(file)},
+      JSON.stringify({ pid: process.pid, port: Number(process.env.MEMRO_LOCAL_PORT), token: "fixture" })), 300);
+  `);
+  const probes = [];
+  t.mock.method(globalThis, "fetch", async (address, options) => {
+    const url = new URL(address);
+    probes.push([url.port, options.headers]);
+    const proof = createHmac("sha256", "fixture").update(url.searchParams.get("nonce")).digest("hex");
+    return Response.json({ proof: url.port === "49002" ? proof : "wrong" });
+  });
+  const target = await discoverCoordinator(() => script);
+  assert.equal(target.port, 49002);
+  assert.equal(probes[0][0], "49001");
+  assert.ok(probes.every(([, headers]) => headers === undefined));
 });

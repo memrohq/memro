@@ -512,7 +512,8 @@ const restartOffline = "When agents are idle, run `memro local off`, then `memro
 /** The local coordinator for an offline machine, started if it isn't running. */
 async function offlineCoordinator({ installed = false, signal } = {}) {
   // The installed observer also serves signed-in accounts on Node 18.
-  if (!installed || savedOffline()) requireSqlite();
+  const localOnly = !installed || savedOffline();
+  if (localOnly) requireSqlite();
   const env = { ...process.env, MEMRO_HOME: memroHome() };
   // An observer cannot choose the saved account's daemon credentials.
   if (installed) {
@@ -524,7 +525,7 @@ async function offlineCoordinator({ installed = false, signal } = {}) {
     const script = path.join(hooks, "memro-local.mjs");
     if (!fs.existsSync(script)) installHookFiles(hooks);
     return script;
-  }, { verify: installed, signal, env });
+  }, { verify: installed, localOnly, signal, env });
 }
 
 /** Offline: coordination routes come from this machine; anything that needs an
