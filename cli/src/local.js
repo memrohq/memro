@@ -32,7 +32,7 @@ import { accountConfig, readCredentials } from "./keychain.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "./child.js";
 import { hookUpdatesEnabled, installingHooks, readHookVersion, shouldReplaceHook } from "./hook-version.js";
-import { startConflictMonitor } from "./conflicts.js";
+import { startConflictMonitor, supersededCheckouts } from "./conflicts.js";
 import { readSeen } from "./inbox-seen.js";
 import { createMessageWakeWorker } from "./message-wake.js";
 import { currentStatus, idleSession, readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
@@ -449,6 +449,28 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     ...(l.status ? { status: (({ trust, ...rest }) => rest)(l.status) } : {}),
   });
 
+  const presenceClaim = (p) => ({
+    agent: p.machine, machine: p.machine, resource: p.resource, reason: p.intent, session_id: p.session,
+    ...(p.parent_session ? { parent_session: p.parent_session } : {}),
+    created_at: p.since, heartbeat_at: p.updated_at, repo_id: p.repo_id || "", sync_mode: p.sync_mode || "batch",
+    ...(p.status ? { status: p.status } : {}),
+  });
+
+  // The lease map already replaces agents/<session> in place. Retire only
+  // superseded copies in the synced presence cache, including late replies.
+  function retireCheckouts() {
+    if (!remote.presence.length) return;
+    const at = now();
+    const local = [...leases.values()].filter(l => l.resource.startsWith("agents/") && l.expires > at).map(asClaim);
+    // A sync arriving after SessionEnd must not revive a previous checkout.
+    for (const h of history) {
+      if (!h.resumed) local.push({ resource: h.resource, session_id: h.session, status: h.status, heartbeat_at: h.released_at, released_at: h.released_at });
+    }
+    const peers = remote.presence.map(presenceClaim);
+    const stale = supersededCheckouts([...local, ...peers], at);
+    if (stale.size) remote.presence = remote.presence.filter((_, i) => !stale.has(peers[i]));
+  }
+
   function staleAgent(resource, session, status, lease) {
     if (!resource.startsWith("agents/") || !status) return false;
     const prior = lease || history.find((h) => h.resource === resource && h.session === session);
@@ -489,6 +511,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
         l.pid = 0;
       } else if (t - l.parentSince >= 1000) l.pid = candidate;
     }
+    if (resource === "agents/" + session && status) retireCheckouts();
     if (fresh || intent || status) changed(session);
     const out = { granted: true, lease_id: l.id, expires_at: iso(expires) };
     expireNotes();
@@ -555,12 +578,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     const local = live().map((l) => ({ ...asClaim(l), repo_id: l.repo_id || "", sync_mode: syncMode }));
     const finished = history.filter(h => !h.resumed).map((h) => ({ lease_id: h.lease_id, agent: "local", resource: h.resource, reason: h.intent, session_id: h.session,
       created_at: h.since, heartbeat_at: h.released_at, released_at: h.released_at, repo_id: h.repo_id, sync_mode: h.sync_mode, status: h.status }));
-    const others = remote.presence.map((p) => ({
-      agent: p.machine, machine: p.machine, resource: p.resource, reason: p.intent, session_id: p.session,
-      ...(p.parent_session ? { parent_session: p.parent_session } : {}),
-      created_at: p.since, heartbeat_at: p.updated_at, repo_id: p.repo_id || "", sync_mode: p.sync_mode || "batch",
-      ...(p.status ? { status: p.status } : {}),
-    }));
+    const others = remote.presence.map(presenceClaim);
     localIntents = localIntents.filter((m) => Date.parse(m.expires_at) > now());
     const intents = [...remote.intents, ...localIntents].map(m => {
       if (!m.receipt_requested && !m.received_at) return m;
@@ -631,6 +649,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
         const before = agentsFingerprint(remote.presence);
         onMessages(answer?.intents || []);
         remote = { presence: answer?.presence || [], intents: answer?.intents || [], project_repo_ids: answer?.project_repo_ids || [] };
+        retireCheckouts();
         // Another machine's agent (a teammate's too) changed its files or state: rescan this machine's agents against it.
         if (agentsFingerprint(remote.presence) !== before) onChange(undefined);
       },
@@ -688,6 +707,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     if (!resource || expires <= now() || blocking(resource, session) || alive(leases.get(resource))) return false;
     if (staleAgent(resource, session, status)) return false;
     add({ id: crypto.randomUUID(), resource, session, intent, status, repo_id, created: now(), heartbeat: now(), expires });
+    if (resource === "agents/" + session) retireCheckouts();
     changed(session);
     return true;
   }

@@ -150,7 +150,7 @@ const statusOf = (claim) => {
   if (claim?.status && typeof claim.status === "object") return claim.status;
   const text = claim?.reason || claim?.intent || "";
   if (typeof text === "object") return text;
-  try { return JSON.parse(text); } catch { return {}; }
+  try { return JSON.parse(text) ?? {}; } catch { return {}; }
 };
 
 /** A terminal is gone only when its own adapter reports not found. Other CLI
@@ -199,15 +199,16 @@ export function probeClosedTerminal(workspace, claim = {}, run = execFileSync) {
   return "unknown";
 }
 
+const reportedCheckout = status => String(status.checkout || status.checkout_tag || status.worktree_tag || status.worktree || "");
+
 export function statusAgent(claim) {
   const status = statusOf(claim);
   const session = claim?.session_id || status.session_id || "";
-  const checkout = status.checkout || status.checkout_tag || status.worktree_tag || status.worktree || "";
   const branch = status.branch || status.branch_name || "";
   const repoID = status.repo_id || claim?.repo_id || "";
   return {
     session,
-    checkout: String(checkout),
+    checkout: reportedCheckout(status),
     branch: String(branch),
     repo_id: String(repoID),
     changed_files: sanitizeChangedFiles(status.changed_files),
@@ -299,6 +300,37 @@ export function endedSessions(claims) {
   return new Set([...newest].filter(([, v]) => ENDED.has(v.state)).map(([session]) => session));
 }
 
+// A sync can refresh the heartbeat on an old per-repo copy without the
+// agent having visited that checkout again. Prefer the agent's event clock.
+// Keep actual live grants even if a newer report names another checkout.
+export function supersededCheckouts(claims, now = Date.now()) {
+  const latest = new Map(), reports = [];
+  for (const claim of claims) {
+    if (!String(claim.resource || "").startsWith("agents/")) continue;
+    const status = statusOf(claim);
+    const session = claim.session_id || status.session_id;
+    const checkout = reportedCheckout(status);
+    if (!session || !checkout) continue;
+    const event = status.event_at_ms;
+    const at = Number.isSafeInteger(event) ? event : Date.parse(claim.heartbeat_at) || Date.parse(claim.created_at) || 0;
+    const live = !!claim.lease_id && !claim.released_at && Date.parse(claim.expires_at) > now;
+    // An imported row without an event time only has a sync timestamp.
+    // It cannot displace a direct report by the same session.
+    const direct = Number.isSafeInteger(event) || live;
+    const report = { claim, session, checkout, at, live, direct };
+    reports.push(report);
+    const prev = latest.get(session);
+    if (!prev || (direct !== prev.direct ? direct : at > prev.at || (at === prev.at && live && !prev.live))) {
+      latest.set(session, report);
+    }
+  }
+  const stale = new Set();
+  for (const { claim, session, checkout, live } of reports) {
+    if (!live && checkout !== latest.get(session).checkout) stale.add(claim);
+  }
+  return stale;
+}
+
 // Where a file hold was taken: the last "[<checkout>]" tag of its reason, as
 // hook.js whereOf reads it (kept here to avoid an import cycle).
 const heldIn = (reason = "") => [...(String(reason).match(/( \[[^\]]+\])+$/)?.[0] || "").matchAll(/\[([^\]]+)\]/g)]
@@ -335,7 +367,10 @@ export function allowWorktree(dir, minutes = 10, now = Date.now()) {
  * it edited there (#358). */
 export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false, allowed = new Set() }) {
   if (approved) return null;
-  const ended = endedSessions(claims);
+  const now = Date.now();
+  const stale = supersededCheckouts(claims, now);
+  const current = claims.filter(c => !stale.has(c));
+  const ended = endedSessions(current);
   for (const target of gitWriteTargets(command, cwd)) {
     const root = gitTop(target.cwd);
     if (!root) continue;
@@ -347,10 +382,11 @@ export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "
     // this worktree, whoever else reports the folder. Holds never add an owner;
     // shared checkouts keep their finer per-file checks.
     if (editors.has(sessionId) && editors.size === 1) continue;
-    for (const claim of claims) {
-      if (!String(claim.resource || "").startsWith("agents/")) continue;
+    for (const claim of current) {
+      if (!String(claim.resource || "").startsWith("agents/") || claim.released_at) continue;
+      if (claim.expires_at && !(Date.parse(claim.expires_at) > now)) continue;
       const agent = statusAgent(claim);
-      if (!agent.session || agent.session === sessionId || !agent.checkout || ended.has(agent.session)) continue;
+      if (!agent.session || agent.session === sessionId || !agent.checkout || ended.has(agent.session) || ENDED.has(statusOf(claim).state)) continue;
       if (normalizedCheckout(agent.checkout) === here) {
         return { owner: agent.session, branch: agent.branch || branchAt(target.cwd), operation: target.operation, checkout: agent.checkout, command: target.command };
       }

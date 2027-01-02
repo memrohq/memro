@@ -16,6 +16,45 @@ const { messageWakeOutcomes } = await import("../src/message-wake.js");
 
 const call = (c, route, body = {}) => c.routes[route](body);
 
+test("a checkout move retires the superseded checkout even if an old sync arrives late", () => {
+  let now = 10000;
+  const c = createCoordinator({now:()=>now});
+  const session = "reviewer", resource = "agents/"+session;
+  const report = (checkout, time) => ({state:"working", checkout, event_at_ms:time});
+  const visit = {machine:"cloud",resource,session,repo_id:"b",status:report("/b@host",9000),
+    updated_at:new Date(15000).toISOString()};
+  const file = {machine:"cloud",resource:"b/file",session,repo_id:"b"};
+  const peer = {...visit,session:"owner",resource:"agents/owner"};
+  const presence = [visit,file,peer];
+  const rows = () => call(c,"GET /coordination/active")[1].claims;
+  c.syncPayload("local").done({presence});
+  const late = c.syncPayload("local");
+  assert.ok(rows().some(r=>r.status?.checkout==="/b@host" && r.session_id===session));
+  call(c,"POST /coordination/claim",{resource,session_id:session,repo_id:"a",status:report("/a@host",now)});
+  const check = () => {
+    assert.deepEqual(rows().filter(r=>r.resource===resource).map(r=>r.status.checkout),["/a@host"]);
+    assert.ok(rows().some(r=>r.resource===file.resource));
+    assert.ok(rows().some(r=>r.resource===peer.resource));
+  };
+  check();
+  late.done({presence});
+  check();
+  const legacy = {...visit, status:{state:"working", checkout:"/b@host"}};
+  c.syncPayload("local").done({presence:[legacy,file,peer]});
+  check();
+  const stale = call(c,"POST /coordination/claim",{resource,session_id:session,repo_id:"b",status:visit.status});
+  assert.equal(stale[1].ignored,true);
+  check();
+  now += 1000;
+  call(c,"POST /coordination/claim",{resource,session_id:session,status:{...report("/a@host",now),state:"finished"}});
+  call(c,"POST /coordination/release",{resource,session_id:session});
+  c.syncPayload("local").done({presence});
+  check();
+  now += 1000;
+  call(c,"POST /coordination/claim",{resource,session_id:session,repo_id:"b",status:report("/b@host",now)});
+  assert.deepEqual(rows().filter(r=>r.resource===resource).map(r=>r.status.checkout),["/b@host"]);
+});
+
 test("overlaps and normalize match the server's rules", () => {
   assert.ok(overlaps("repo/a", "repo/a/b.js"));
   assert.ok(overlaps("repo/a/b.js", "repo/a"));

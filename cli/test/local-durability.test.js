@@ -108,6 +108,20 @@ for (const engine of ["Node", ...(process.env.MEMRO_BLOOD_TEST_BINARY ? ["Blood"
     return { post, active, crash };
   };
 
+  test(engine + " a checkout move keeps just the latest session report after restart", async t => {
+    const state = fixture(t,false);
+    const first = await start(state);
+    const session_id = "reviewer", resource = "agents/" + session_id;
+    const report = (repo_id,event_at_ms) => first.post("claim",{resource,session_id,repo_id,
+      status:{state:"working",checkout:"/"+repo_id+"@host",event_at_ms}});
+    for (const [repo,at] of [["a",1],["b",2],["a",3]]) assert.ok((await report(repo,at)).granted);
+    assert.ok((await report("b",2)).ignored);
+    await first.crash();
+    const second = await start(state);
+    const rows = (await second.active()).claims.filter(c=>c.resource===resource);
+    assert.deepEqual(rows.map(r=>[r.repo_id,r.status.checkout]),[["a","/a@host"]]);
+  });
+
   test(engine + " save_id survives concurrent retries, SIGKILL and engine changes", async t => {
     const state = fixture(t, false);
     const note = { content: "Retain the original receipt", project_id: "demo", save_id: "1234abcd-0000-4000-8000-000000000760" };
