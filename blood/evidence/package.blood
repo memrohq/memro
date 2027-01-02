@@ -1,0 +1,5 @@
+Package {
+    name: "evidence"
+    version: "0.1.0"
+    entry: "evidence.main"
+}
