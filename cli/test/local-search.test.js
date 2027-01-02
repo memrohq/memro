@@ -375,3 +375,27 @@ test("repeated passage ranking stays fresh across corrections, edits, queries an
   index.forget();
   check("What about local receipts?");
 });
+
+test("scoped recall keeps a complete project answer ahead of repeated global terms (#492)", () => {
+  const query = "push notification retry";
+  const notes = Array.from({ length: 8 }, (_, i) => ({
+    id: "bench-" + i, project_id: "", created_at: "2024-01-01T00:00:00.000Z",
+    content: "Push notification retry benchmark " + i + ": notification delivery retry timings for the push service.",
+  }));
+  const current = { id: "current", project_id: "shop", created_at: "2027-01-01T00:00:00.000Z",
+    content: "Push notification retry policy: we decided to retry once on a 410 because the device token may have rotated." };
+  notes.push(current, { ...current, id: "other", project_id: "other", content: query },
+    { ...current, id: "expired", valid_until: "2025-01-01", content: query });
+  const index = createSearch({ immutable: true });
+  for (const semantic of [null, notes.map(() => 0.75)]) {
+    const top = (q, project = "shop") => index.rank(notes, q, {
+      project, limit: 1, semantic, now: Date.UTC(2027, 0, 2), explain: true,
+    })[0];
+    assert.equal(top(query).id, "current");
+    assert.equal(top(query).similarity, 1);
+    assert.match(top(query + " benchmark").id, /^bench-/);
+    assert.match(top("notification").id, /^bench-/);
+    assert.match(top(query, "unrelated").id, /^bench-/);
+    assert.equal(top(query, "other").id, "other");
+  }
+});

@@ -499,17 +499,21 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
       // Apply the project boost over the full score range before selecting hits.
       const span = touched ? touched.length : scores.length;
       if (project) {
-        let low = Infinity, high = 0;
+        let low = Infinity, high = 0, globalHit = false;
         for (let j = 0; j < span; j++) {
           const i = touched ? touched[j] : j;
           if (!scores[i]) continue;
+          if (!items[i].project_id) globalHit = true;
           low = Math.min(low, scores[i]);
           high = Math.max(high, scores[i]);
         }
         for (let j = 0; j < span; j++) {
           const i = touched ? touched[j] : j;
           if (scores[i] && items[i].project_id === project) {
-            scores[i] += Math.max((high - low) * 0.5, scores[i] * 0.1, 1e-6);
+            // Repeated terms in short global notes can crowd out a complete
+            // project answer. Only raise the floor for full multi-term hits.
+            const full = globalHit && wanted.length > 1 && matched[i] === wanted.length;
+            scores[i] += Math.max((high - low) * 0.5, scores[i] * (full ? 0.5 : 0.1), 1e-6);
           }
         }
       }

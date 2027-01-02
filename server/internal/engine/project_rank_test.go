@@ -70,6 +70,26 @@ func TestSearchPrefersTheCurrentProject(t *testing.T) {
 	if with < 0 || without < 0 || with > without-3 || with > 4 {
 		t.Fatalf("project memory rank: %d without the project, %d with it; want it at least 3 places higher and in the top 5", without, with)
 	}
+	// Global benchmark repetitions can otherwise take every slot before
+	// the current project is preferred. Try a different project so the
+	// original rank comparison above stays independent.
+	decision := insert("Push notification retry policy: we decided to retry once on a 410 because the device token may have rotated.", "shop")
+	for _, tc := range []struct {
+		query        string
+		wantDecision bool
+	}{
+		{"push notification retry", true},
+		{"push notification retry benchmark", false},
+	} {
+		resp, err := eng.Search(ctx, domain.SearchQuery{AgentID: agentID, ProjectID: "shop", Query: tc.query, Limit: 1, Mode: "keyword"}, tenantID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Results) != 1 || (resp.Results[0].MemoryID == decision.String()) != tc.wantDecision ||
+			(!tc.wantDecision && resp.Results[0].ProjectScoped) {
+			t.Fatalf("top hit for %q: %+v", tc.query, resp.Results)
+		}
+	}
 }
 
 // CodeRabbit on #493: with two candidates, or a tie, a close project memory

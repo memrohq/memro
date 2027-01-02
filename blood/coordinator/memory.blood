@@ -174,9 +174,13 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
     let best: Vec<u64> = []
     let low = 1.0e30
     let high = 0.0
+    let global_hit = false
     if !project.is_empty() {
-        for score in scores {
-            if score > 0.0 && score < low { low = score }
+        for i in 0..size {
+            let score = scores[i]
+            if score == 0.0 { continue }
+            if field(mem.rows[i],"project_id").is_empty() { global_hit = true }
+            if score < low { low = score }
             if score > high { high = score }
         }
     }
@@ -185,7 +189,10 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
         if scores[i] == 0.0 { continue }
         if !project.is_empty() && field(mem.rows[i],"project_id") == project {
             let bonus = (high-low) * 0.5
-            if bonus < scores[i] * 0.1 { bonus = scores[i] * 0.1 }
+            // Match Node's floor for a complete multi-term project answer.
+            let full = global_hit && unique.len() > 1 && matched[i] == unique.len()
+            let floor = scores[i] * (if full { 0.5 } else { 0.1 })
+            if bonus < floor { bonus = floor }
             scores[i] += bonus
         }
     }
