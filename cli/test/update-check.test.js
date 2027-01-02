@@ -28,7 +28,7 @@ test("versions compare by number, and prereleases are never offered", () => {
 
 test("a newer release on npm gives a one-line notice, asking npm at most once a day", async (t) => {
   const { calls, check } = setup(t);
-  assert.match(await check(), /^Memro 0\.1\.21 is available \(you have 0\.1\.20\)\. Update: memro update$/);
+  assert.match(await check(), /^Memro 0\.1\.21 is available \(you have 0\.1\.20\)\. Update: npx memro-cli@latest doctor$/);
   assert.match(await check({ now: 1_000_000 + 60_000 }), /0\.1\.21 is available/, "the cached answer still shows");
   assert.equal(calls.length, 1);
   await check({ now: 1_000_000 + 25 * 3600_000 });
@@ -58,4 +58,18 @@ test("an unreachable or odd registry gives no notice and waits a day before aski
   assert.equal(asked, 1);
   const odd = async () => new Response(JSON.stringify({ version: "latest; rm -rf /" }));
   assert.equal(await check({ fetchImpl: odd, now: 1_000_000 + 25 * 3600_000 }), "");
+});
+
+test("temporary npx and project shims do not count as a standalone CLI", async (t) => {
+  const { check } = setup(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memro-path-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const shim = path.join(dir, "_npx", "hash", "node_modules", ".bin");
+  const global = path.join(dir, "bin");
+  for (const bin of [shim, global]) {
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, process.platform === "win32" ? "memro.cmd" : "memro"), "", { mode: 0o755 });
+  }
+  assert.match(await check({ env: { PATH: shim } }), /Update: npx memro-cli@latest doctor$/);
+  assert.match(await check({ env: { PATH: [shim, global].join(path.delimiter) } }), /Update: memro update$/);
 });

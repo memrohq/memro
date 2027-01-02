@@ -63,7 +63,7 @@ function setup(t) {
 test("--version and -v use only local metadata and bypass automatic hook installation", (t) => {
   const { home, hooks } = setup(t);
   const version = flag => execFileSync(process.execPath, [cli, flag], { encoding: "utf8",
-    env: { ...process.env, MEMRO_API_URL: "invalid" } });
+    env: { ...process.env, PATH: "", MEMRO_API_URL: "invalid" } });
   assert.match(version("-v"), /Hooks +not installed\nCoordinator +off/);
   assert.deepEqual(fs.readdirSync(home), []);
   hooks(oldBuild);
@@ -73,7 +73,7 @@ test("--version and -v use only local metadata and bypass automatic hook install
   assert.match(output, /^Memro CLI +\d+\.\d+\.\d+/);
   assert.ok(output.includes("Hooks        " + oldBuild));
   assert.ok(output.includes("Coordinator  " + oldBuild + " (last reported)"));
-  assert.match(output, /999\.0\.1.*last checked[\s\S]+memro update/);
+  assert.match(output, /999\.0\.1.*last checked[\s\S]+npx memro-cli@latest doctor/);
   assert.doesNotMatch(output, /private/);
   assert.equal(readHookVersion(), oldBuild);
   assert.deepEqual(JSON.parse(fs.readFileSync(updateCacheFile())), { latest: "999.0.1", checked_at: 42 });

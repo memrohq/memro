@@ -4,6 +4,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { memroHome } from "./home.js";
+import { onPath } from "./workspace.js";
+
+// npx adds temporary executables to PATH. They disappear when the command ends.
+export function updateHint(env = process.env, checkOnly = false) {
+  const searchPath = (env.PATH || "").split(path.delimiter)
+    .filter(dir => path.isAbsolute(dir) && path.basename(dir).toLowerCase() !== ".bin")
+    .join(path.delimiter);
+  if (onPath("memro", searchPath)) return checkOnly ? "memro update --check" : "memro update";
+  return checkOnly ? "npx memro-cli@latest update --check" : "npx memro-cli@latest doctor";
+}
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LATEST_URL = "https://registry.npmjs.org/memro-cli/latest";
@@ -54,6 +64,6 @@ export async function updateNotice({ current, offline = false, env = process.env
     saveUpdateCache(cache, file);
   }
   return isNewer(cache.latest, current)
-    ? `Memro ${cache.latest} is available (you have ${current}). Update: memro update`
+    ? `Memro ${cache.latest} is available (you have ${current}). Update: ${updateHint(env)}`
     : "";
 }
