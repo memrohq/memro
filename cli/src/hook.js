@@ -409,9 +409,9 @@ export function locate(file, cwd = process.cwd()) {
 
 export function callerLocation(files, cwd) {
   const locations = files.map(file => fileLocation(file, cwd));
-  const { top, repo } = locations[0];
+  const { top, repo, remote } = locations[0];
   if (!top || !repo) return null;
-  return { top, repo, files: locations.filter(loc => loc.top === top && loc.repo === repo)
+  return { top, repo, repoID: remoteIdentity(remote), files: locations.filter(loc => loc.top === top && loc.repo === repo)
     .map(loc => loc.resource.slice(repo.length + 1)) };
 }
 
@@ -2623,20 +2623,6 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   const command = commandOf(input);
   writeResolution(session, resolutionBefore(command, input.cwd, input.tool_use_id, session));
   const warnings = ruleWarnings(input, tool, session);
-  if (cfg.localOnly && process.env.MEMRO_FAST_CONFLICTS === "1" && !command && TOOLS[tool].files(input).length) {
-    try {
-      const { symbolWarnings, liveCallers } = await import("./symbol-conflicts.js");
-      const active = await call(cfg, "/coordination/active", undefined, session, 300);
-      const claims = active.claims || [];
-      let live = [];
-      try {
-        const files = TOOLS[tool].files(input);
-        const location = callerLocation(files, input.cwd);
-        if (location) live = await liveCallers(claims, session, location);
-      } catch { /* keep published evidence when the working tree is unavailable */ }
-      warnings.push(...symbolWarnings(claims, session, live));
-    } catch { /* advisory only, always continue to the lease check */ }
-  }
   if (command) for (const invocation of coordination.gitCommandSegments(command, input.cwd)) {
     const { command: gitCommand, cwd: segmentCwd, words: originalWords, gitIndex } = invocation;
     const words = originalWords.slice(gitIndex);
@@ -2724,6 +2710,27 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
       const known = await memoriesAbout(cfg, session, location).catch(() => []);
       if (known.length) warnings.push(`Memro remembers this about ${resource}:\n${known.map((c) => `- ${c}`).join("\n")}`);
     }
+  }
+  // Read active work after claiming so simultaneous edits cannot both
+  // miss each other. The optional checks never delay a denial.
+  if (cfg.localOnly && process.env.MEMRO_FAST_CONFLICTS === "1" && !command && TOOLS[tool].files(input).length) {
+    try {
+      const { symbolWarnings, liveCallers } = await import("./symbol-conflicts.js");
+      const active = await call(cfg, "/coordination/active", undefined, session, 300);
+      const claims = active.claims || [];
+      let live = [];
+      try {
+        const files = TOOLS[tool].files(input);
+        const location = callerLocation(files, input.cwd);
+        if (location) {
+          const { liveDownloadCheck } = await import("./plan.js");
+          const check = liveDownloadCheck(claims, session, location);
+          if (check) warnings.push(check);
+          live = await liveCallers(claims, session, location);
+        }
+      } catch { /* keep published evidence when the working tree is unavailable */ }
+      warnings.push(...symbolWarnings(claims, session, live));
+    } catch { /* advisory only, never change the claim decision */ }
   }
   if (!waits.length && !warnings.length) return null;
   return {
