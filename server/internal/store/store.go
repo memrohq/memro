@@ -485,7 +485,7 @@ const memoryColumns = `id, agent_id, tenant_id, content, memory_type, visibility
 	COALESCE(document_date, created_at), event_date, session_id, COALESCE(is_atomic, false),
 	COALESCE(entity_tags, '{}'), COALESCE(relationship_types, '{}'), COALESCE(access_count, 0),
 	COALESCE(confidence, 1.0), COALESCE(last_accessed_at, created_at), metadata, COALESCE(source, ''),
-	COALESCE(author_type, ''), project_id, team_id, COALESCE(topics, '{}'), valid_from, valid_until, COALESCE(fact_status, ''), COALESCE(saved_by, ''),
+	COALESCE(author_type, ''), project_id, team_id, COALESCE(topics, '{}'), valid_from, valid_until, COALESCE(fact_status, ''), COALESCE(saved_by, ''), COALESCE(importance, 2), COALESCE(importance_reason, 'legacy default'),
     CASE WHEN team_id IS NULL THEN '' ELSE COALESCE((
       SELECT u.email FROM agent_identities ai JOIN users u ON u.id = ai.user_id
       WHERE ai.id = memories.agent_id AND ai.tenant_id = memories.tenant_id
@@ -497,7 +497,7 @@ func scanMemory(row pgx.Row) (domain.Memory, error) {
 	var meta []byte
 	err := row.Scan(&m.ID, &m.AgentID, &m.TenantID, &m.Content, &memType, &vis, &m.CreatedAt, &m.FileID, &m.AssetURL,
 		&m.DocumentDate, &m.EventDate, &m.SessionID, &m.IsAtomic, &m.EntityTags, &m.RelationshipTypes,
-		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID, &m.TeamID, &m.Topics, &m.ValidFrom, &m.ValidUntil, &m.FactStatus, &m.SavedBy, &m.Author)
+		&m.AccessCount, &m.Confidence, &m.LastAccessedAt, &meta, &m.Source, &m.AuthorType, &m.ProjectID, &m.TeamID, &m.Topics, &m.ValidFrom, &m.ValidUntil, &m.FactStatus, &m.SavedBy, &m.Importance, &m.ImportanceReason, &m.Author)
 	if err != nil {
 		return m, err
 	}
@@ -540,6 +540,11 @@ func (s *Store) InsertMemory(ctx context.Context, m *domain.Memory) error {
 }
 
 func memoryValues(m *domain.Memory) []any {
+	if m.Importance == 0 {
+		if err := m.SetImportance(nil, false); err != nil {
+			m.Importance, m.ImportanceReason = 2, "fact or procedure"
+		}
+	}
 	var meta any
 	if len(m.Metadata) > 0 && string(m.Metadata) != "null" {
 		meta = []byte(m.Metadata)
@@ -554,15 +559,15 @@ func memoryValues(m *domain.Memory) []any {
 		m.ID, m.AgentID, m.TenantID, m.Content, string(m.MemoryType), string(m.Visibility), m.CreatedAt,
 		m.FileID, m.AssetURL, m.DocumentDate, m.EventDate, m.SessionID, m.IsAtomic, m.EntityTags,
 		m.RelationshipTypes, m.AccessCount, m.Confidence, m.LastAccessedAt, meta, nullable(m.Source),
-		nullable(m.AuthorType), m.ProjectID, m.TeamID, m.Topics, m.ValidFrom, m.ValidUntil, nullable(m.FactStatus), nullable(m.SavedBy),
+		nullable(m.AuthorType), m.ProjectID, m.TeamID, m.Topics, m.ValidFrom, m.ValidUntil, nullable(m.FactStatus), nullable(m.SavedBy), m.Importance, m.ImportanceReason,
 	}
 }
 
 func insertMemory(ctx context.Context, db memoryWriter, m *domain.Memory) error {
 	_, err := db.Exec(ctx, `INSERT INTO memories (id, agent_id, tenant_id, content, memory_type, visibility,
 			created_at, file_id, asset_url, document_date, event_date, session_id, is_atomic, entity_tags,
-			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics, valid_from, valid_until, fact_status, saved_by)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)`, memoryValues(m)...)
+			relationship_types, access_count, confidence, last_accessed_at, metadata, source, author_type, project_id, team_id, topics, valid_from, valid_until, fact_status, saved_by, importance, importance_reason)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)`, memoryValues(m)...)
 	return err
 }
 
@@ -575,7 +580,7 @@ func (s *Store) InsertMemories(ctx context.Context, memories []*domain.Memory) e
 		"id", "agent_id", "tenant_id", "content", "memory_type", "visibility", "created_at",
 		"file_id", "asset_url", "document_date", "event_date", "session_id", "is_atomic", "entity_tags",
 		"relationship_types", "access_count", "confidence", "last_accessed_at", "metadata", "source",
-		"author_type", "project_id", "team_id", "topics", "valid_from", "valid_until", "fact_status", "saved_by",
+		"author_type", "project_id", "team_id", "topics", "valid_from", "valid_until", "fact_status", "saved_by", "importance", "importance_reason",
 	}, len(memories), func(i int) []any { return memoryValues(memories[i]) })
 }
 
@@ -1170,7 +1175,7 @@ func (s *Store) RestoreMemory(ctx context.Context, id uuid.UUID, agentID string,
 		return nil, err
 	}
 	// The row is put back column for column; columns added later get their defaults.
-	if _, err := tx.Exec(ctx, `INSERT INTO memories SELECT * FROM jsonb_populate_record(NULL::memories, $1)`, row); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO memories SELECT * FROM jsonb_populate_record(NULL::memories, '{"importance":2,"importance_reason":"legacy default"}'::jsonb || $1::jsonb)`, row); err != nil {
 		return nil, err
 	}
 	return &m, tx.Commit(ctx)

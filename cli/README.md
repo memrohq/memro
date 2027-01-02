@@ -166,6 +166,15 @@ scope, source, available match details and the number omitted from the top
 ten. The estimate uses four bytes per token of result JSON. It counts full
 rows, including attribution. Edit warnings cite the project rule line.
 
+Memro sets importance locally at save time without a model call. Events get 1,
+facts and procedures get 2, and profiles, project rules, corrections and decisions
+with a reason get 3. Older notes count as 2. Override the level with
+`memro remember --importance 3 "Never deploy on Friday"`.
+Use `memro recall --why "deploy"` to see the level and reason.
+Importance breaks ties among eligible matches. When a token budget cuts the
+results, Memro prefers important notes within 10% of the first match in each
+group. Cleanup leaves level 3 notes alone.
+
 In an empty Git repository without an origin, the offline CLI and the
 local server CLI use the ID in `.memro/project`. The first use creates
 it, even before the first commit. Keep this file when moving the project.

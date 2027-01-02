@@ -24,6 +24,9 @@ priv fn pack_value(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -
     let seen: Set<str> = Set.new()
     let values: Vec<std.json.Value> = []
     let costs: Vec<u64> = []
+    let levels: Vec<u64> = []
+    let relevance: Vec<f64> = []
+    let projects: Vec<str> = []
     let sessions: Vec<str> = []
     let bytes = "{\"results\":[]}".len()
     for row in rows {
@@ -33,6 +36,9 @@ priv fn pack_value(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -
         if !values.is_empty() { bytes += 1 }
         bytes += text.len()
         costs.push(text.len())
+        levels.push(importance_of(row))
+        relevance.push((row.get("similarity") ?? .Null).as_f64() ?? 0.0)
+        projects.push(field(row,"project_id"))
         sessions.push(field(row,"session_id"))
         values.push(std.json.Value.parse(text) ?? return .None)
     }
@@ -46,10 +52,11 @@ priv fn pack_value(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -
         answer.push("results", std.json.Value.parse(std.json.encode(values)) ?? return .None)
     } else {
         let left = tokens * 4 - extra - "{\"results\":[],\"budget_exceeded\":true}".len()
-        let ranked = select_rows(costs,sessions,left,false)
+        let order = budget_order(levels,relevance,projects)
+        let ranked = select_rows(costs,sessions,left,false,order)
         let selected = ranked.kept
         if ranked.coverage > 0 {
-            let spread = select_rows(costs,sessions,left,true)
+            let spread = select_rows(costs,sessions,left,true,order)
             if spread.coverage > ranked.coverage { selected = spread.kept }
         }
         let kept: Vec<std.json.Value> = []
@@ -63,12 +70,29 @@ priv fn pack_value(rows: Vec<Map<str,std.json.Value>>, tokens: u64, mode: str) -
 }
 
 
+// Keep the output in relevance order. Only change which rows get
+// space first, within a band anchored to the first similarity.
+priv fn budget_order(levels: Vec<u64>, relevance: Vec<f64>, projects: Vec<str>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let i = 0u64
+    while i < levels.len() {
+        let end = i+1
+        while end < levels.len() && relevance[i] > 0.0 && projects[end] == projects[i] &&
+            relevance[end] >= relevance[i]*0.9 && relevance[end] <= relevance[i] { end += 1 }
+        for level in [3u64,2u64,1u64] {
+            for j in i..end { if levels[j] == level { order.push(j) } }
+        }
+        i = end
+    }
+    order
+}
+
 priv struct BudgetRows {
     kept: Vec<bool>,
     coverage: u64,
 }
 
-priv fn select_rows(costs: Vec<u64>, sessions: Vec<str>, available: u64, diversify: bool) -> BudgetRows {
+priv fn select_rows(costs: Vec<u64>, sessions: Vec<str>, available: u64, diversify: bool, order: Vec<u64>) -> BudgetRows {
     let left = available
     // A session repeat at rank r gets another turn at 2r, after
     // fresh hits at that rank. A distant hit cannot jump the queue.
@@ -80,8 +104,10 @@ priv fn select_rows(costs: Vec<u64>, sessions: Vec<str>, available: u64, diversi
         let rank = tick + 1
         for backfill in [false,true] {
             if backfill && (!diversify || rank % 2 != 0) { continue }
-            let i = if backfill { rank/2 - 1 } else { tick }
-            if i >= costs.len() || selected[i] { continue }
+            let index = if backfill { rank/2 - 1 } else { tick }
+            if index >= order.len() { continue }
+            let i = order[index]
+            if selected[i] { continue }
             let session = sessions[i]
             if diversify && !backfill && covered.contains(session) { continue }
             let cost = costs[i] + comma

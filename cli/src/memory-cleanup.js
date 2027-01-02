@@ -73,7 +73,7 @@ export function compact(dir, now = Date.now()) {
       const signs = stances(prefixes, process.env.MEMRO_CLEANUP_BINARY);
       for (const [i, { seq, record, note }] of batch.entries()) {
         const { id, created_at, ...fields } = note;
-        const k = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+        const k = createHash("sha256").update(JSON.stringify(note.importance === 3 ? { ...fields, id } : fields)).digest("hex");
         const raw = Buffer.from(record);
         const old = now - Date.parse(created_at) > 30 * 86400000;
         const data = old && raw.length >= 512 ? deflateRawSync(raw) : raw;

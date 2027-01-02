@@ -357,6 +357,10 @@ export function parseArgs(argv) {
       if (!opts.minutes) throw Error("--minutes needs a value");
     } else if ((a === "--minutes" || a === "--reason") && opts.command === "claim") {
       opts[a.slice(2)] = argv[++i];
+    } else if (a === "--importance" && opts.command === "remember") {
+      const value = argv[++i];
+      if (!/^[1-3]$/.test(value)) throw Error("--importance must be 1, 2 or 3");
+      opts.importance = Number(value);
     } else if (a === "--token-budget" && opts.command === "recall") {
       const value = argv[++i];
       if (!/^\d+$/.test(value) || Number(value) < 16 || Number(value) > 1000000) {
@@ -923,7 +927,7 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
   try {
     for (let i = 0; i < memories.length; i += 500) {
       const items = memories.slice(i, i + 500).filter((m) => typeof m?.content === "string" && m.content.trim()).map((m) => ({
-        content: m.content, memory_type: m.memory_type || "semantic",
+        content: m.content, memory_type: m.memory_type || "semantic", ...(m.importance && { importance: m.importance }),
         ...(m.project_id ? { project_id: m.project_id } : { scope: "global" }),
         ...(m.created_at ? { document_date: m.created_at } : {}),
         ...(m.session_id && { session_id: m.session_id }),
@@ -2478,7 +2482,7 @@ async function remember(opts) {
     origin.saved_by ??= "user";
     origin.saved_via = "cli";
   }
-  const res = await request(api, "/memory", { method: "POST", key, json: { content, ...origin, memory_type: "semantic", ...(project && { project_id: project }) } });
+  const res = await request(api, "/memory", { method: "POST", key, json: { content, ...origin, importance: opts.importance, memory_type: "semantic", ...(project && { project_id: project }) } });
   if (!res.ok) throw new Error(`Couldn't remember it: ${res.data?.message || res.data?.error || res.status}`);
   if (typeof res.data?.id !== "string" || !res.data.id.trim()) {
     throw new Error("Could not confirm the save. Check memro recall before retrying.");
@@ -2565,7 +2569,8 @@ async function recall(opts) {
       const similarity = Number.isFinite(m.similarity) ? "similarity " + m.similarity.toFixed(2) : "";
       const score = Number.isFinite(m.score) ? "score " + m.score.toFixed(3) : "";
       const scope = m.project_id ? "project" : local ? "global" : m.project_scope || "scope unavailable";
-      const reason = [scope, res.data.search_mode || res.data.mode, match, similarity, score].filter(Boolean);
+      const importance = "importance " + (m.importance ?? 2) + " (" + (m.importance_reason || "legacy default") + ")";
+      const reason = [scope, res.data.search_mode || res.data.mode, match, similarity, score, importance].filter(Boolean);
       console.log(ui.c.dim("  ↳ " + reason.map(terminalLabel).join(" · ")));
     }
     if (local && m.staleness?.label === "may be stale") {

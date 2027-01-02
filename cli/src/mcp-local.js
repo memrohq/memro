@@ -24,13 +24,14 @@ const memoryMaxChars = 10_000;
 const string = { type: "string", minLength: 1 };
 const project_id = { ...string, maxLength: 200, description: "Set by hooks. Omit." };
 const save_id = { ...string, maxLength: 36, description: "Lowercase UUID. Reuse for retries of the same local save." };
+const importance = { type: "integer", minimum: 1, maximum: 3 };
 const holder_session = { ...string, description: "Set by hooks. Omit." };
 const tool = (name, description, properties, required = []) => ({
   name, description, inputSchema: { type: "object", properties, required, additionalProperties: false },
 });
 const tools = [
   tool("remember", "Save a fact on this machine for later sessions.", {
-    content: { ...string, maxLength: memoryMaxChars }, save_id, type: { ...string, maxLength: 40 }, project_id, holder_session,
+    content: { ...string, maxLength: memoryMaxChars }, importance, save_id, type: { ...string, maxLength: 40 }, project_id, holder_session,
   }, ["content"]),
   tool("recall", "Find local memories by keyword and, when configured, by meaning.", {
     query: string, limit: { type: "integer", minimum: 1, maximum: 50 }, project_id,
@@ -49,7 +50,7 @@ const tools = [
 const injected = { type: "string" };
 const liteTools = [
   tool("remember", "Save a fact.", {
-    content: { ...string, maxLength: memoryMaxChars }, save_id, project_id: injected, holder_session: injected,
+    content: { ...string, maxLength: memoryMaxChars }, importance, save_id, project_id: injected, holder_session: injected,
   }, ["content"]),
   tool("recall", "Find saved facts.", {
     query: string, project_id: injected, limit: { type: "integer", minimum: 1, maximum: 50 },
@@ -190,7 +191,7 @@ async function call(name, args, session, available) {
   const project_id = args.project_id || projectOf();
   if (name === "remember") {
     const label = args.holder_session && !args.holder_session.startsWith("mcp:") ? args.holder_session : session;
-    return request("/memory", { content: args.content, save_id: args.save_id, memory_type: args.type, project_id, saved_by: label, session_id: conversationID(label) });
+    return request("/memory", { content: args.content, importance: args.importance, save_id: args.save_id, memory_type: args.type, project_id, saved_by: label, session_id: conversationID(label) });
   }
   // An empty project means all projects at the coordinator. When launched
   // outside a project, ask for global results only.

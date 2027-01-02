@@ -323,6 +323,7 @@ type createMemoryRequest struct {
 	AgentID    string  `json:"agent_id"`
 	Content    string  `json:"content"`
 	MemoryType *string `json:"memory_type"`
+	Importance *int    `json:"importance"`
 	Visibility *string `json:"visibility"`
 	memoryDates
 	SessionID *string         `json:"session_id"`
@@ -419,6 +420,10 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 		MemoryType: memType, Visibility: vis, CreatedAt: now, DocumentDate: now, LastAccessedAt: now,
 		Confidence: 1, EntityTags: extract.Entities(req.Content), RelationshipTypes: []string{},
 		Metadata: req.Metadata,
+	}
+	if err := m.SetImportance(req.Importance, false); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	if err := req.memoryDates.apply(m, nil); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
@@ -578,6 +583,10 @@ func (s *Server) createMemoriesBatch(w http.ResponseWriter, r *http.Request) {
 			Metadata: req.Metadata,
 		}
 
+		if err := m.SetImportance(req.Importance, false); err != nil {
+			httpError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if err := req.memoryDates.apply(m, nil); err != nil {
 			httpError(w, http.StatusBadRequest, fmt.Sprintf("item %d: %v", i, err))
 			return
@@ -1046,6 +1055,7 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 		Content    string  `json:"content"`
 		Reason     string  `json:"reason"`
 		MemoryType *string `json:"memory_type"`
+		Importance *int    `json:"importance"`
 	}
 	if err := decodeJSON(body(r), &req); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
@@ -1087,6 +1097,10 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 		EntityTags: extract.Entities(req.Content), RelationshipTypes: []string{}, Metadata: old.Metadata,
 		// The new version replaces the old in place: same project (ADR 0044), team and topics.
 		ProjectID: old.ProjectID, TeamID: old.TeamID, Topics: old.Topics,
+	}
+	if err := m.SetImportance(req.Importance, true); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	if err := req.memoryDates.apply(m, old); err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())

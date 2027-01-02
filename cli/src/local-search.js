@@ -72,6 +72,21 @@ function isoTime(date) {
 
 const CORRECTION = /^(?:replaces|supersedes) ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):\s+(?=\S)/i;
 
+// Save once. Old rows deliberately stay neutral, even if today's rule
+// would classify their text differently. Keep Go and Blood in sync.
+export function savedImportance({ content, memory_type, saved_by, source, importance, replaces }) {
+  const result = (importance, importance_reason) => ({ importance, importance_reason });
+  if (importance !== undefined) return result(importance, "explicit");
+  if (replaces || CORRECTION.test(content)) return result(3, "correction");
+  if (memory_type === "profile") return result(3, "profile");
+  if ([source, saved_by].includes(".memro/rules.md")) return result(3, "project rule");
+  const text = " " + content.toLowerCase().replace(/[^a-z]+/g, " ") + " ";
+  const decision = / (decided|decision|chose|chosen|adopted|selected) /.test(text);
+  if (decision && / (because|reason|so that) /.test(text)) return result(3, "decision with reason");
+  if (!decision && memory_type === "episodic") return result(1, "event");
+  return result(2, decision ? "decision" : "fact or procedure");
+}
+
 // A request for a saved file often describes the artifact without spelling
 // out its path. Keep location words out of the subject match in that case.
 const LOCATION = /\b(?:folder|directory|filepath|file path|path to)\b/i;
@@ -569,6 +584,7 @@ export function createSearch({ immutable = false, checkRules = false } = {}) {
       const compare = (a, b) => (datedExact && Number(datedExact.has(b)) - Number(datedExact.has(a)))
         || ((literal || semantic) && Number(complete(b)) - Number(complete(a)))
         || (literal && Number(literal.has(b)) - Number(literal.has(a))) || scores[b] - scores[a]
+        || (items[b].importance ?? 2) - (items[a].importance ?? 2)
         || (dates ? dates[b] - dates[a] : String(items[b].created_at).localeCompare(String(items[a].created_at))) || a - b;
       const count = hints && limit > 0 ? Math.max(20, limit) : limit;
       const hits = distinct ? distinctHits(items, scores, count, compare, touched) : bestHits(scores, count, compare, touched);

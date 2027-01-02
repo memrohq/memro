@@ -33,9 +33,10 @@ export function fitRecallBudget(rows, budget, exceeded = false) {
 
   // Only reserve the warning when something actually has to be omitted.
   remaining = budget * 4 - Buffer.byteLength('{"results":[],"budget_exceeded":true}');
-  const ranked = selectRows(results, costs, remaining, false);
+  const order = budgetOrder(results);
+  const ranked = selectRows(results, costs, remaining, false, order);
   if (ranked.sessions.size && results.some(row => row.session_id && !ranked.sessions.has(row.session_id))) {
-    const spread = selectRows(results, costs, remaining, true);
+    const spread = selectRows(results, costs, remaining, true, order);
     // A long row can crowd out several shorter ones. Prefer the original
     // ranking unless the alternative actually covers more sessions.
     if (spread.sessions.size > ranked.sessions.size) return spread.page;
@@ -43,10 +44,28 @@ export function fitRecallBudget(rows, budget, exceeded = false) {
   return ranked.page;
 }
 
-function selectRows(results, costs, remaining, diversify) {
+// Anchor each band at its first eligible match. Comparing neighbors
+// pairwise would let a chain of small gaps promote a distant result.
+function budgetOrder(rows) {
+  const order = rows.map((_, i) => i);
+  const relevance = row => row.similarity ?? row.score;
+  for (let i = 0; i < rows.length;) {
+    const first = rows[i], base = relevance(first);
+    let end = i + 1;
+    while (end < rows.length && base > 0 && rows[end].project_id === first.project_id &&
+      rows[end].project_scope === first.project_scope && relevance(rows[end]) >= base * 0.9 &&
+      relevance(rows[end]) <= base) end++;
+    const band = order.slice(i, end).sort((a, b) => (rows[b].importance ?? 2) - (rows[a].importance ?? 2));
+    for (const index of band) order[i++] = index;
+  }
+  return order;
+}
+
+function selectRows(results, costs, remaining, diversify, order) {
   const sessions = new Set();
   const kept = new Set();
-  const take = i => {
+  const take = rank => {
+    const i = order[rank];
     const bytes = costs[i] + (kept.size ? 1 : 0);
     if (bytes > remaining) return;
     remaining -= bytes;
@@ -58,7 +77,7 @@ function selectRows(results, costs, remaining, diversify) {
   const deferred = [];
   for (let i = 0; i < results.length; i++) {
     while (deferred.length && 2 * (deferred[0] + 1) < i + 1) take(deferred.shift());
-    if (diversify && sessions.has(results[i].session_id)) deferred.push(i);
+    if (diversify && sessions.has(results[order[i]].session_id)) deferred.push(i);
     else take(i);
   }
   for (const i of deferred) take(i);

@@ -219,7 +219,7 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
             let key = std.json.encode(pair)
             let prev = winners.get(key) ?? size
             if prev < size {
-                if scores[prev] > scores[i] || (scores[prev] == scores[i] && field(mem.rows[prev],"created_at") >= field(mem.rows[i],"created_at")) {
+                if scores[prev] > scores[i] || (scores[prev] == scores[i] && (importance_of(mem.rows[prev]) > importance_of(mem.rows[i]) || (importance_of(mem.rows[prev]) == importance_of(mem.rows[i]) && field(mem.rows[prev],"created_at") >= field(mem.rows[i],"created_at")))) {
                     scores[i] = 0.0
                     continue
                 }
@@ -238,7 +238,8 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
             if scores[prior] == scores[i] {
                 if recent {
                     if effective_date(mem.rows[prior]) > effective_date(mem.rows[i]) { break }
-                } else if field(mem.rows[prior],"created_at") > field(mem.rows[i],"created_at") { break }
+                } else if importance_of(mem.rows[prior]) > importance_of(mem.rows[i]) ||
+                    (importance_of(mem.rows[prior]) == importance_of(mem.rows[i]) && field(mem.rows[prior],"created_at") > field(mem.rows[i],"created_at")) { break }
             }
             pos -= 1
         }
@@ -314,6 +315,10 @@ priv fn memory_request(mut mem: Memory, dir: str, op: u32, body: Map<str, std.js
     row.insert("id",string(id.text()))
     row.insert("content",string(text))
     let kind = field(body,"memory_type")
+    let priority = saved_importance(body,text,kind)
+    if priority.0 < 1 || priority.0 > 3 { return error_reply(400,"importance must be 1, 2 or 3") }
+    row.insert("importance",std.json.Value.from_u64(priority.0))
+    row.insert("importance_reason",string(priority.1))
     row.insert("memory_type", if kind.is_empty() { string("semantic") } else { string(kind) })
     row.insert("project_id",string(field(body,"project_id")))
     row.insert("created_at",string(iso(now)))
@@ -334,6 +339,7 @@ priv fn memory_request(mut mem: Memory, dir: str, op: u32, body: Map<str, std.js
             (body.contains("project_id") && !(body.get("project_id") ?? .Null).is_str()) ||
             std.text.char_count(field(body,"project_id")) > 200 { return error_reply(400,"Invalid save scope or type") }
         if mem.receipts.get_view(key) is .Some(prior) {
+            if body.contains("importance") && importance_of(prior) != priority.0 { return error_reply(409,"save_id already used for a different note") }
             for k in ["content","project_id","memory_type"] {
                 if field(prior,k) != field(row,k) { return error_reply(409,"save_id already used for a different note") }
             }

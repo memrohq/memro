@@ -211,7 +211,7 @@ priv fn context_rows(rows: Vec<Map<str,std.json.Value>>, policy: ContextPolicy) 
         if label != "public" && (policy.audience != "private" || (label != "private" && label != "fact")) { continue }
         let plain = true
         for key in row.keys_view() {
-            if key != "id" && key != "save_id" && key != "content" && key != "memory_type" && key != "project_id" &&
+            if key != "id" && key != "importance" && key != "importance_reason" && key != "save_id" && key != "content" && key != "memory_type" && key != "project_id" &&
                 key != "saved_by" && key != "saved_via" && key != "session_id" && key != "created_at" { plain = false; break }
         }
         if !plain { continue }

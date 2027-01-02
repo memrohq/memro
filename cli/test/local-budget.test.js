@@ -251,3 +251,46 @@ test("a long alternate hit cannot reduce session coverage or break a tie", () =>
     assert.deepEqual(fitRecallBudget(rows.slice(0, n), budget), expected);
   }
 });
+
+for (const engine of ["Node", "Blood"]) test(engine + " keeps a near-match rule under a tight budget without changing ordinary relevance", {
+  skip: engine === "Blood" && !process.env.MEMRO_BLOOD_TEST_BINARY,
+}, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-importance-"));
+  const stops = [];
+  t.after(async () => {
+    for (const stop of stops) await stop();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 8 });
+  });
+  fs.mkdirSync(path.join(home, ".memro"));
+  let save, search;
+  if (engine === "Blood") {
+    const { port, token } = await startBlood(home, false, stops);
+    const send = async (route, body) => {
+      const response = await fetch("http://127.0.0.1:" + port + route, {
+        method: body ? "POST" : "GET", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+        body: body && JSON.stringify(body), signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    save = row => send("/memory", row);
+    search = args => send("/search?" + new URLSearchParams(args));
+  } else {
+    const mem = createLocalMemory({ file: path.join(home, ".memro", "local-memory.sqlite") });
+    stops.push(() => mem.close());
+    save = row => assert.equal(mem.remember(row)[0], 200);
+    search = async args => (await mem.search(args))[1];
+  }
+  const query = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+  await save({ content: query, memory_type: "episodic", project_id: "shop" });
+  await save({ content: query.replace(" kappa", ""), memory_type: "profile", project_id: "shop" });
+  await save({ content: query, importance: 3, project_id: "other" });
+  const args = { query, mode: "keyword", project_id: "shop" };
+  const full = await search(args);
+  assert.deepEqual(full.results.map(r => r.importance), [1, 3]);
+  const budget = Math.ceil((Math.max(...full.results.map(r => Buffer.byteLength(JSON.stringify(r)))) + 45) / 4);
+  const cut = await search({ ...args, token_budget: String(budget) });
+  assert.equal(cut.budget_exceeded, true);
+  assert.deepEqual(cut.results.map(r => r.importance), [3]);
+  assert.deepEqual((await search(args)).results, full.results);
+});

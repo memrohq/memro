@@ -6,7 +6,7 @@ namespace coordinator
 priv fn duplicate_key(row: Map<str,std.json.Value>, project: str) -> Option<str> {
     if field(row,"project_id") != project || field(row,"id").is_empty() || field(row,"memory_type").is_empty() { return .None }
     for key in row.keys_view() {
-        if key != "id" && key != "project_id" && key != "content" && key != "memory_type" &&
+        if key != "id" && key != "importance" && key != "importance_reason" && key != "project_id" && key != "content" && key != "memory_type" &&
             key != "saved_by" && key != "saved_via" && key != "created_at" && key != "session_id" { return .None }
     }
     let words = words_of(field(row,"content"))
@@ -39,7 +39,7 @@ priv fn review_pairs(rows: Vec<Map<str,std.json.Value>>, project: str, older: st
     for i in 0..rows.len() {
         let .Some(key) = duplicate_key(rows[i],project) else { continue }
         let j = latest.lookup(key) ?? return .None
-        if i == j { continue }
+        if i == j || importance_of(rows[i]) == 3 { continue }
         if !older.is_empty() {
             if field(rows[i],"id") == older && field(rows[j],"id") == newer {
                 let result = std.json.object()

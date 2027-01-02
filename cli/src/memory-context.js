@@ -114,7 +114,7 @@ export async function filteredRecall(args, lite, readPolicy, search) {
 // Local policy applies only to the local owner's plain records. Do not
 // interpret imported team, sensitivity or identity fields as permission.
 // Check metadata before reading text or invoking any ranking function.
-const localFields = new Set(["id", "save_id", "content", "memory_type", "project_id", "saved_by", "saved_via", "session_id", "created_at"]);
+const localFields = new Set(["id", "importance", "importance_reason", "save_id", "content", "memory_type", "project_id", "saved_by", "saved_via", "session_id", "created_at"]);
 export function rankPermitted(rows, request, policy, rank) {
   if (typeof request?.query !== "string" || !request.query.trim() || request.query.length > 10000 ||
       typeof policy?.project !== "string" || policy.project !== request.project_id ||
