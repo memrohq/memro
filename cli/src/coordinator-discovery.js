@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "./child.js";
 import { CoordinatorError } from "./coordinator-response.js";
+import { acquireWriter } from "./light-store.js";
 import { memroHome } from "./home.js";
 
 function registration() {
@@ -51,29 +52,60 @@ export async function probeCoordinator({ port, token }, { verify = true, signal,
     saveIds: health.save_ids === true, distinct: health.distinct_search, blood: health.engine === "blood", vectors: health.query_vectors === true };
 }
 
+// A crashed daemon can leave a PID that now belongs to another program.
+// Both offline engines hold this companion lock for their entire lifetime.
+// Never open the notes database or keep the lock across a launch.
+function writerBusy() {
+  const dir = path.join(memroHome(), ".memro");
+  if (!fs.existsSync(path.join(dir, "local-writer.sqlite"))) return false;
+  try {
+    const release = acquireWriter(dir);
+    release();
+    return false;
+  } catch (err) {
+    return err.cause?.errcode === 5; // SQLITE_BUSY
+  }
+}
+
+function unavailable(local) {
+  if (validPort(local.port) && running(local.pid)) {
+    return new CoordinatorError("unreachable", "Local coordinator is running but unreachable from here. Allow this app to reach 127.0.0.1:" + local.port + " through the sandbox or firewall.");
+  }
+  return new CoordinatorError("not_running", "Local coordinator is not running. Run `memro local on` in a shell that can start Node, then retry.");
+}
+
 export async function discoverCoordinator(script, { verify = true, signal, env } = {}) {
-  const deadline = performance.now() + 4500;
+  signal?.throwIfAborted();
+  const initial = registration();
+  const target = await probeCoordinator(initial, { verify, signal });
+  signal?.throwIfAborted();
+  if (target) return target;
+  if (validPort(initial.port) && running(initial.pid) && writerBusy()) throw unavailable(initial);
+
   let child, failed = false;
-  do {
+  try {
+    const file = script();
+    child = spawn(process.execPath, [file], { cwd: path.parse(file).root, detached: true, stdio: "ignore", env });
+    child.once("error", () => { failed = true; });
+    child.unref();
+  } catch { throw unavailable(initial); }
+
+  // A competing launcher can lose the writer lock before the winner
+  // registers. Give both launchers the same Windows cold-start window.
+  const deadline = performance.now() + 10_000;
+  let waitingForWinner = false;
+  while (!failed && performance.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 100));
     signal?.throwIfAborted();
     const local = registration();
-    const target = await probeCoordinator(local, { verify, signal, timeout: Math.min(750, deadline - performance.now()) });
+    const next = await probeCoordinator(local, { verify, signal });
     signal?.throwIfAborted();
-    if (target) return target;
-    if (validPort(local.port) && running(local.pid)) {
-      throw new CoordinatorError("unreachable", "Local coordinator is running but unreachable from here. Allow this app to reach 127.0.0.1:" + local.port + " through the sandbox or firewall.");
+    if (next) return next;
+    if (local.pid !== initial.pid && validPort(local.port) && running(local.pid)) throw unavailable(local);
+    if (!waitingForWinner && (child.exitCode !== null || child.signalCode)) {
+      if (!writerBusy()) break;
+      waitingForWinner = true;
     }
-    if (!child) {
-      try {
-        const file = script();
-        child = spawn(process.execPath, [file], { cwd: path.parse(file).root, detached: true, stdio: "ignore", env });
-        child.once("error", () => { failed = true; });
-        child.unref();
-      } catch { break; }
-    }
-    // A competing launcher can lose the writer lock before the winner
-    // publishes local.json. A child exit alone isn't a startup failure.
-    await new Promise(resolve => setTimeout(resolve, 100));
-  } while (!failed && performance.now() < deadline);
-  throw new CoordinatorError("not_running", "Local coordinator is not running. Run `memro local on` in a shell that can start Node, then retry.");
+  }
+  throw unavailable(registration());
 }

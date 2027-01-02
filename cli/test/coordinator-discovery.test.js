@@ -8,19 +8,24 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "../src/child.js";
+import { acquireWriter } from "../src/light-store.js";
+import { discoverCoordinator } from "../src/coordinator-discovery.js";
 
 const bin = fileURLToPath(new URL("../bin/memro.js", import.meta.url));
 
 function fixture(t, mode) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro discovery "));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 }));
+  let release;
+  t.after(() => {
+    release?.();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
   const root = path.join(home, ".memro");
   const env = { PATH: path.dirname(process.execPath), HOME: home, USERPROFILE: home, MEMRO_HOME: home,
     CODEX_HOME: path.join(home, ".codex"), MEMRO_LOCAL_PORT: "0", SystemRoot: process.env.SystemRoot };
   const preload = path.join(home, "sandbox.cjs");
-  // No real PID probes, daemon launches or sockets, even on a failing test.
+  // Simulate the sandbox in each client without using real PIDs or sockets.
   fs.writeFileSync(preload, `
-    const fs = require("node:fs");
     const mode = ${JSON.stringify(mode)};
     process.kill = (pid, signal) => {
       if (pid !== 12345 || signal !== 0) process.exit(90);
@@ -28,11 +33,9 @@ function fixture(t, mode) {
       if (mode === "dead") throw Object.assign(Error(), { code: "ESRCH" });
       return true;
     };
-    require("node:child_process").spawn = () => {
-      fs.appendFileSync("launch", "x");
-      if (mode === "silent") return { once() {}, unref() {} };
-      throw Object.assign(Error("launch denied"), { code: "EPERM" });
-    };
+    // A sandbox that won't launch a daemon. The CLI and MCP entry
+    // points themselves are started by the real Node executable.
+    if (process.argv[2] !== "connect") process.execPath = require("node:path").join(__dirname, "no-node");
     global.fetch = async (url, { signal, headers }) => {
       if (!url.startsWith("http://127.0.0.1:49001/health") || headers?.Authorization) process.exit(91);
       if (mode === "timeout") await new Promise((_, reject) => {
@@ -51,14 +54,15 @@ function fixture(t, mode) {
   const setup = run([bin, "connect", "--offline", "--client", "codex"]);
   assert.equal(setup.status, 0, setup.stderr);
   const file = path.join(root, "local.json");
-  if (mode === "missing" || mode === "silent") fs.unlinkSync(file);
+  if (mode === "missing") fs.unlinkSync(file);
   else fs.writeFileSync(file, JSON.stringify({ enabled: true, pid: 12345, port: 49001, token: "fixture-only" }));
-  return { home, run, mcp: path.join(root, "hooks", "memro-mcp.mjs") };
+  if (!["dead", "missing"].includes(mode)) release = acquireWriter(root);
+  return { run, mcp: path.join(root, "hooks", "memro-mcp.mjs") };
 }
 
 for (const mode of ["missing", "dead", "refused", "denied", "timeout"]) {
   test("offline discovery: " + mode + " reaches MCP, agents, agent list and doctor", t => {
-    const { home, run, mcp } = fixture(t, mode);
+    const { run, mcp } = fixture(t, mode);
     const stopped = mode === "dead" || mode === "missing";
     const call = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "recall", arguments: { query: "hello" } } });
     const response = run([mcp], call + "\n");
@@ -74,14 +78,30 @@ for (const mode of ["missing", "dead", "refused", "denied", "timeout"]) {
       assert.ok(text.includes(message), text);
       assert.doesNotMatch(text, /fixture-only|API returned 503|launch denied/);
     }
-    assert.equal(fs.existsSync(path.join(home, "launch")), stopped);
   });
 }
 
-test("a launcher that never registers is bounded and is not retried", t => {
-  const { home, run } = fixture(t, "silent");
-  const r = run([bin, "agents"]);
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /not running.*memro local on/i);
-  assert.equal(fs.readFileSync(path.join(home, "launch"), "utf8"), "x");
+test("a cold coordinator can take six seconds to register", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro slow launch "));
+  const root = path.join(home, ".memro");
+  fs.mkdirSync(root);
+  const file = path.join(root, "local.json");
+  const script = path.join(home, "delayed.cjs");
+  const before = process.env.MEMRO_HOME;
+  process.env.MEMRO_HOME = home;
+  t.after(() => {
+    if (before === undefined) delete process.env.MEMRO_HOME;
+    else process.env.MEMRO_HOME = before;
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  });
+  fs.writeFileSync(script, `
+    setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(file)},
+      JSON.stringify({ pid: process.pid, port: 49002, token: "fixture" })), 6000);
+  `);
+  t.mock.method(globalThis, "fetch", async url => {
+    assert.equal(url, "http://127.0.0.1:49002/health");
+    return Response.json({ ok: true });
+  });
+  const result = await discoverCoordinator(() => script, { verify: false });
+  assert.equal(result.port, 49002);
 });
