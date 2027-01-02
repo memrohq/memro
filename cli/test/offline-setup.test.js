@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "../src/child.js";
+import { execFile, execFileSync, spawnSync } from "../src/child.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -135,9 +135,35 @@ test("a folder or a plain file named like a tool is not that tool", async (t) =>
 
 // What developers hit setting up locally (#571): each case runs the real CLI.
 test("without a terminal or flags, connect says what to pass instead of hanging", (t) => {
-  const { run } = offlineHome(t);
-  const output = run("connect", "--offline");
-  assert.match(output, /pass --yes|--client/);
+  const { env } = offlineHome(t);
+  const result = spawnSync(process.execPath, [bin, "connect", "--offline"],
+    { env, cwd: env.HOME, encoding: "utf8", timeout: 6500 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr.trim(), /^.*connect --offline --client codex.*--yes.*$/);
+  assert.ok(!fs.existsSync(path.join(env.HOME, ".memro", "credentials.json")));
+});
+
+test("offline setup reports a restricted profile in one line", t => {
+  const { env } = offlineHome(t);
+  const guard = path.join(env.HOME, "read-only.cjs");
+  fs.writeFileSync(guard, `
+    const fs = require("node:fs");
+    const mkdir = fs.mkdirSync;
+    fs.mkdirSync = function(dir, ...args) {
+      if (dir === require("node:path").join(process.env.MEMRO_HOME, ".memro")) {
+        throw Object.assign(Error("private path"), { code: "EPERM" });
+      }
+      return mkdir(dir, ...args);
+    };
+  `);
+  const r = spawnSync(process.execPath, ["--require", guard, bin, "connect", "--offline", "--client", "codex"],
+    { env, cwd: env.HOME, encoding: "utf8", timeout: 6500 });
+  assert.ifError(r.error);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr.trim(), /^.*write access.*writable MEMRO_HOME.*$/);
+  assert.doesNotMatch(r.stdout + r.stderr, /private path|Setup complete/);
 });
 
 test("an account key in the environment is never replaced by offline mode", (t) => {
