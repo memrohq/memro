@@ -150,7 +150,9 @@ Usage
   npx memro-cli local on|off|status
                              Coordinate this machine's agents locally: claims take
                              milliseconds and only a summary syncs to Memro
-  npx memro-cli local on --fast  Experimental offline Blood coordinator (keyword search only)
+  npx memro-cli local on         Prefer installed Blood for offline keyword search, otherwise Node
+  npx memro-cli local on --node  Use Node even when Blood is installed
+  npx memro-cli local on --fast  Install and use experimental Blood (offline keyword search only)
   npx memro-cli local share on|off
                              Whether what each agent is doing syncs (file names always do)
   npx memro-cli local tasks on|off
@@ -1053,6 +1055,11 @@ async function connectOffline(opts, { targets, scope, cwd, summary }) {
   await prepareOffline();
   saveCredentials({ mode: "local" });
   enableLocalCoordination();
+  const coordinator = readLocal();
+  if (!coordinator.pid && !coordinator.engine && !coordinator.standalone) {
+    const { preferInstalledBlood } = await import("./local-fast.js");
+    if (preferInstalledBlood(coordinator, summary.warn)) await startInstalledBlood();
+  }
   const ok = installLocalTools(opts, { targets, scope, cwd, ...summary });
   if (ok || !targets.length) await importProjectRules(opts, cwd, null, summary.warn);
   ui.gap();
@@ -2658,9 +2665,17 @@ function formatPath(filePath, scope, cwd) {
   return tilde(filePath);
 }
 
+async function startInstalledBlood() {
+  const { switchEngine } = await import("./local-fast.js");
+  const started = await switchEngine({ fast: true, enabled: true, automatic: true });
+  if (started) ui.line("Using installed Blood for offline keyword search. Run npx memro-cli local on --node to switch back.");
+  else ui.warn("Blood could not start. Node will start on the next edit.");
+}
+
 /** `memro local on|off|status`: the local coordinator (memro ADR 0038). */
 async function local(opts) {
   const [action = "status"] = opts.args;
+  if (opts.args.includes("--node") && (action !== "on" || opts.args.length !== 2)) throw Error("Usage: memro local on --node");
   if (opts.args.includes("--fast") && (action !== "on" || opts.args.length !== 2)) throw Error("Usage: memro local on --fast");
   if (action === "up" || action === "down" || (action === "status" && fs.existsSync(path.join(memroHome(), ".memro", "stack", "settings.json")))) {
     if (opts.args.length > 1 || opts.key || opts.apiExplicit) throw Error("Usage: memro local up|down|status");
@@ -2685,12 +2700,23 @@ async function local(opts) {
   }
   if (action === "on" && !hasAccountKey(opts, readCredentials(CREDENTIALS(), false))) await prepareOffline();
   const settings = readLocal();
+  if (action === "on" && settings.standalone && opts.args.length === 1) {
+    return ui.line("Standalone Blood profile. Start the coordinator with memro-blood --offline.");
+  }
+  if (action === "on" && opts.args.length === 1 && savedOffline() &&
+      !hasAccountKey(opts, readCredentials(CREDENTIALS(), false)) && !settings.standalone) {
+    const { preferInstalledBlood } = await import("./local-fast.js");
+    if (preferInstalledBlood(settings, ui.warn)) {
+      if (settings.engine === "blood" && settings.enabled && settings.pid) return ui.line("Blood is already selected.");
+      return startInstalledBlood();
+    }
+  }
   if ((action === "on" || action === "off") && (opts.args.includes("--fast") || settings.engine === "blood")) {
     const fast = opts.args.includes("--fast");
     if (fast && (!savedOffline() || process.env.MEMRO_API_KEY)) throw Error("Fast mode requires memro connect --offline with no account key.");
     const { switchEngine } = await import("./local-fast.js");
     await switchEngine({ fast, enabled: action === "on" });
-    ui.line(fast ? "Experimental Blood coordinator started. Keyword search only. Use memro local on for Node semantic search."
+    ui.line(fast ? "Experimental Blood coordinator started. Keyword search only. Use memro local on --node for Node semantic search."
       : action === "on" ? "Node selected. The next edit starts the coordinator." : "Fast mode stopped. Node is the default again.");
     return;
   }
@@ -2763,7 +2789,7 @@ async function local(opts) {
     const state = JSON.parse(fs.readFileSync(path.join(path.dirname(localFile()), "local-state.json"), "utf8"));
     showHandoffCleanup(state.handoff_cleanup);
   } catch { /* no local snapshot yet */ }
-  if (settings.engine === "blood") ui.warn("Experimental Blood coordinator. Keyword search only. Run memro local on to restore Node.");
+  if (settings.engine === "blood") ui.warn("Experimental Blood coordinator. Keyword search only. Run memro local on --node to restore Node.");
   if (settings.machine_id) ui.line(ui.c.dim(`This machine: ${settings.machine_id}`));
   if (settings.enabled) ui.line(ui.c.dim("Sync mode: " + syncMode));
   ui.line(ui.c.dim(`Start assigned tasks: ${settings.start_tasks === true ? "on" : "off (npx memro-cli local tasks on)"}`));
