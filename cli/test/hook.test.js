@@ -2116,10 +2116,12 @@ test("with `memro local on`, claims go to the local coordinator; legacy remote f
   fs.writeFileSync(path.join(HOME, ".memro", "local.json"), JSON.stringify({ enabled: true, port: 47999, token: "tok" }));
   forgetLocalCoordinator();
   const seen = [];
+  let blocked = false;
   globalThis.fetch = async (url, init = {}) => {
     seen.push({ url, auth: init.headers?.Authorization });
     if (String(url).startsWith("http://127.0.0.1:47999/health")) return (() => { const n = new URL(url).searchParams.get("nonce"); return { ok: true, json: async () => ({ ok: true, proof: createHmac("sha256", "tok").update(n).digest("hex") }) }; })();
     if (url.endsWith("/coordination/claim")) {
+      if (blocked) return { ok:true, json:async () => ({ granted:false, holder:"Codex on laptop", holder_session:"codex:auditor", intent:"review" }) };
       return { ok: true, json: async () => ({ granted: true, elsewhere: [{ holder_session: "codex:9", resource: A, intent: "refactor [/other@laptop]", machine: "m2" }] }) };
     }
     return { ok: true, json: async () => ({}) };
@@ -2131,6 +2133,11 @@ test("with `memro local on`, claims go to the local coordinator; legacy remote f
     assert.equal(claim.auth, "Bearer tok");
     assert.ok(seen.some((c) => c.url.startsWith(cfg.api)), "rules and memory still come from the cloud");
     assert.equal(out, null, "cross-worktree messages come only from actual range conflicts");
+    blocked = true;
+    const denied = await handle(edit(inRepo("a.js")), cfg);
+    const why = denied.hookSpecificOutput.permissionDecisionReason;
+    assert.match(why, /being changed by Codex on laptop/);
+    assert.match(why, /memro-cli send codex:auditor /);
   } finally {
     fs.rmSync(path.join(HOME, ".memro", "local.json"), { force: true });
     forgetLocalCoordinator();

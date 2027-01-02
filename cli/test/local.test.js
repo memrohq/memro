@@ -80,6 +80,19 @@ test("one holder per file and per folder tree; your own claims extend", () => {
   assert.equal(call(c, "POST /coordination/claim", { resource: "repo/a.js", session_id: "s2" })[1].granted, true, "expired leases free the file");
 });
 
+test("a file outliving its agent lease stops using that tool name", () => {
+  let now = 100;
+  const c = createCoordinator({ now: () => now });
+  const claim = (session_id,resource,args) => call(c,"POST /coordination/claim",{session_id,resource,...args})[1];
+  claim("owner","shop/src");
+  claim("owner","agents/owner",{ status:{tool:"Codex"}, ttl_seconds:1 });
+  assert.equal(claim("peer","shop/src/file").holder,"Codex");
+  now += 1000;
+  assert.equal(claim("peer","shop/src/file").holder,"Local agent");
+  claim("owner","agents/owner",{ status:{tool:"bad\nname"} });
+  assert.equal(claim("peer","shop/src/file").holder,"Local agent");
+});
+
 test("local claim waits sync with the actual holder and exclude hook probes", () => {
   const c = createCoordinator();
   const claim = (body) => call(c, "POST /coordination/claim", body);

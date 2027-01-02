@@ -42,6 +42,29 @@ priv fn blocked_by(rows: Vec<Map<str, std.json.Value>>, path: str, session: str)
     if found == rows.len() { .None } else { .Some(found) }
 }
 
+// Use only the exact live presence lease. Dashboard tickets get the tool
+// alone. Authenticated coordination clients can also see a remote host.
+priv fn short_label(text: str) -> str {
+    if clipped(text,64) != text || label(text) != text { return "" }
+    text.trim()
+}
+
+priv fn holder_names(rows: Vec<Map<str,std.json.Value>>, now: u64, machine: str = "", hostname: str = "") -> Map<str,str> {
+    let names: Map<str,str> = Map.new()
+    for row in rows {
+        let session = field(row,"session")
+        if number(row,"expires") <= now || field(row,"resource") != "agents/$session" { continue }
+        let status = row.get("status") ?? continue
+        let tool = short_label(note_field(status,"tool"))
+        if tool.is_empty() { continue }
+        let host = short_label(note_field(status,"machine"))
+        if !machine.is_empty() && !host.is_empty() && host != machine && std.text.ascii_lower_str(host) != hostname {
+            names.insert(session.clone(),"$tool on $host")
+        } else { names.insert(session.clone(),tool.clone()) }
+    }
+    names
+}
+
 priv fn visible_lease(row: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
     let answer: Map<str, std.json.Value> = Map.new()
     answer.insert("lease_id", string(field(row, "id")))
@@ -64,7 +87,7 @@ priv fn visible_lease(row: Map<str, std.json.Value>) -> Map<str, std.json.Value>
     }
     answer
 }
-priv fn denied(row: Map<str, std.json.Value>, path: str, check: bool) -> http.Response {
+priv fn denied(row: Map<str, std.json.Value>, path: str, check: bool, name: str) -> http.Response {
     let out: Map<str, std.json.Value> = Map.new()
     let holder = field(row, "session")
     let r = field(row, "resource")
@@ -72,16 +95,17 @@ priv fn denied(row: Map<str, std.json.Value>, path: str, check: bool) -> http.Re
     if check {
         let details: Map<str, std.json.Value> = Map.new()
         details.insert("agent", string("local"))
+        details.insert("holder", string(name))
         details.insert("session", string(holder))
         details.insert("resource", string(r))
         details.insert("reason", string(field(row, "intent")))
         details.insert("expires_at", move expires)
         out.insert("decision", string("block"))
-        out.insert("reason", string("Resource '$path' held by session '$holder'."))
+        out.insert("reason", string("Resource '$path' held by $name (session '$holder')."))
         out.insert("details", std.json.Value.parse(std.json.encode(details)) ?? .Null)
     } else {
         out.insert("granted", .Bool(false))
-        out.insert("holder", string("local"))
+        out.insert("holder", string(name))
         out.insert("holder_session", string(holder))
         out.insert("intent", string(field(row, "intent")))
         out.insert("expires_at", move expires)
@@ -104,7 +128,8 @@ priv fn valid(s: Snapshot) -> bool {
 
 // The storage worker serializes mutations. Each mutation edits a private
 // copy. Even an error after rename is reconciled from the file on the next call.
-priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64, days: u64, intents: std.json.Value = .Null) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64, days: u64,
+    machine: str, hostname: str, intents: std.json.Value = .Null) -> http.Response needs { std.sys.Fs, std.sys.Random } {
     let file = std.path.join(dir, "local-state.json")
     let s = read<Snapshot>(file, .{}) ?? return error_reply(500, "invalid state")
     if !valid(s) { return error_reply(500, "invalid lease or handoff") }
@@ -118,7 +143,12 @@ priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64, 
         if (changed || old_count != s.history.len()) && !commit(file, s) { return error_reply(503, "handoff cleanup save failed") }
         if s.handoff_cleanup.is_object() { out.insert("handoff_cleanup", s.handoff_cleanup.clone()) }
         let rows: Vec<Map<str, std.json.Value>> = []
-        for row in s.leases { rows.push(visible_lease(row)) }
+        let names = holder_names(s.leases,now,machine,hostname)
+        for row in s.leases {
+            let claim = visible_lease(row)
+            claim.insert("holder",string(names.get(field(row,"session")) ?? "Local agent"))
+            rows.push(move claim)
+        }
         for h in s.history {
             if (h.get("resumed") ?? .Null) != .Bool(true) { rows.push(history_card(h)) }
         }
@@ -184,7 +214,11 @@ priv fn coordinate(dir: str, op: u32, body: Map<str, std.json.Value>, now: u64, 
         out.insert("resource", string(path))
     } else {
         if op == 10 && !matches { return error_reply(404, "lease absent or replaced") }
-        if blocked_by(s.leases, path, who) is .Some(i) { return denied(s.leases[i], path, op == 6) }
+        if blocked_by(s.leases, path, who) is .Some(i) {
+            let names = holder_names(s.leases,now,machine,hostname)
+            let name = names.get(field(s.leases[i],"session")) ?? "Local agent"
+            return denied(s.leases[i], path, op == 6, name)
+        }
         if op == 6 {
             out.insert("decision", string("allow"))
             return http.Response.json(200, out)

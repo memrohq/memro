@@ -640,7 +640,13 @@ async function call(cfg, route, json, session = json?.session_id, timeoutMs = TI
 async function hookReply(res, route, json, local) {
   if (!res.ok) throw Object.assign(new Error(`${route}: ${res.status}`), { status: res.status });
   if (local && json && ["/coordination/claim", "/coordination/release", "/coordination/handoff"].includes(route)) {
-    return checkReceipt(route, json, await res.json().catch(() => null));
+    const receipt = checkReceipt(route, json, await res.json().catch(() => null));
+    // Only the local coordinator uses holder for display. Cloud responses
+    // carry an agent ID, and older local versions sent the literal "local".
+    if (route === "/coordination/claim" && !receipt.granted && typeof receipt.holder === "string" && receipt.holder !== "local") {
+      receipt.display = oneLine(receipt.holder);
+    }
+    return receipt;
   }
   return res.status === 204 ? null : res.json();
 }
@@ -2686,7 +2692,7 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
     const held = await scriptWritesHeld(cfg, input, session).catch(() => null);
     if (held) {
       log({ tool, session, resource: held.resource, outcome: "deny", holder: held.holder });
-      return deny(`Memro: this command writes files, and it names ${held.resource}, which ${held.holder} is editing (${held.doing}). ` +
+      return deny(`Memro: this command writes files, and it names ${held.resource}, which ${held.display} is editing (${held.doing}). ` +
         "Don't run it yet: do the rest of your task first, then retry. If the script doesn't write that file, edit what it does write " +
         `with your edit tool instead, so Memro can claim it. ${NAMES}`);
     }
@@ -3145,7 +3151,7 @@ export async function scriptWritesHeld(cfg, input, session) {
   for (const file of named) {
     const { resource, checkout } = locate(file, input.cwd);
     const held = claims.find((c) => c.resource === resource && c.session_id !== session && whereOf(c.reason) === checkout);
-    if (held) return { resource, holder: held.session_id, doing: untagged(held.reason) };
+    if (held) return { resource, holder: held.session_id, display: oneLine(held.holder || held.session_id), doing: untagged(held.reason) };
   }
   return null;
 }
@@ -3169,7 +3175,7 @@ export async function shellWritesAfter(input, cfg, session, tool) {
         continue;
       }
       log({ tool, session, resource: verdict.resource, outcome: "unclaimed-write", holder: verdict.holder });
-      notes.push(`Memro: this command changed ${verdict.what}, which ${verdict.holder} is editing, without a claim. ` +
+      notes.push(`Memro: this command changed ${verdict.what}, which ${verdict.display} is editing, without a claim. ` +
         `Check \`git -C "${top}" diff -- ${posix(path.relative(top, file))}\`: if it overwrote their work, put theirs back. ` +
         "Edit files another agent may hold with your edit tool, so Memro can claim them first.");
     }
@@ -3238,7 +3244,7 @@ function log(event, localOnly = false) {
 export const flushReports = () => Promise.allSettled(reports.splice(0));
 
 function fileHolder(claim) {
-  const holder = claim.holder_session || claim.holder || "another agent";
+  const holder = claim.display || claim.holder_session || claim.holder || "another agent";
   const task = untagged(claim.intent) || "task unspecified";
   return oneLine(`${holder} (${task})`);
 }
@@ -3340,10 +3346,10 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
   }
   if (wait) log({ tool, session, resource, outcome: "deny", holder, term: r.holder_mode });
   return {
-    resource, what, holder, waitNotice,
+    resource, what, holder, display: r.display || holder, waitNotice,
     // Benchmark agents told "ask the user" stopped and lost the task; the file
     // is usually free again within a minute or two.
-    deny: `Memro: ${what} is being changed by ${holder}${doing}${waitNotice ? `, and was still held after waiting ${waited / 1000}s` : ""}. ` +
+    deny: `Memro: ${what} is being changed by ${r.display || holder}${doing}${waitNotice ? `, and was still held after waiting ${waited / 1000}s` : ""}. ` +
     "It frees up as soon as that agent stops editing it. Don't stop or ask the user yet: do the rest of your task first, " +
     "then retry this same edit (re-read the file first, since it may have changed). " +
     `Only if it is still refused after several retries, message the holder (npx memro-cli send ${holder} "<message>" --from ${session}) or tell the user. ${NAMES}`,

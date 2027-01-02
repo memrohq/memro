@@ -47,7 +47,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
         patch(dir, "json", encode, "if std.sys.Fs.exists(\"$${file}.fail\") ?? false { return false }\n    $encode")?
         let _ = std.sys.Fs.copy_file("fixtures/disk.blood.txt",std.path.join(dir,"disk.blood"))?
         let save = "memory_request(mut mem, dir, id, body, now)"
-        let lease = "coordinate(dir, id, body, now, days)"
+        let lease = "coordinate(dir, id, body, now, days, host.machine, host.hostname)"
         for site in [save, lease] {
             let guarded = "if std.sys.Fs.exists(std.path.join(dir, \"disk-fault\")) ?? false { provide { DiskFault(dir) } { $site } } else { $site }"
             patch(dir,"main",site,guarded)?

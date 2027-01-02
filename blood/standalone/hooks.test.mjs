@@ -32,7 +32,7 @@ test("native Claude hooks guard edits, warn about Git, and wake only an opted-in
   assert.match(hook("PreToolUse",edit).hookSpecificOutput.additionalContext,/rules\.md:3\b/);
   const denial=hook("PreToolUse",{...edit,session_id:"22222222"}).hookSpecificOutput;
   assert.equal(denial.permissionDecision,"deny");
-  assert.match(denial.permissionDecisionReason,/claude-code:11111111 holds shop\/one.*expires/);
+  assert.match(denial.permissionDecisionReason,/memro-blood holds shop\/one .*claude-code:11111111.*expires/);
   const shell=command=>hook("PreToolUse",{tool_name:"Bash",tool_input:{command}});
   await request("claim",{resource:"shop/two",session_id:"bob",repo_id:"shop"});
   assert.match(shell("git reset --hard").hookSpecificOutput.additionalContext,/another session/);
