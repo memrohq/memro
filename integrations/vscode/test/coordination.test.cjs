@@ -255,3 +255,35 @@ test('file hover reads only scoped matches and local rules, including literal pa
   }
   assert.equal(calls.length, 2);
 });
+
+test('sidebar groups heartbeats and live holds, preserving distinct paths and tasks (#469)', () => {
+  const { boardSessions, sessionCount } = require('../dist/coordination.js');
+  const held = { holder_session: 'codex:1', resource: 'shop/client/index.ts', intent: 'old' };
+  const rows = [
+    held, { ...held, resource: 'shop/api/index.ts' }, held,
+    { session_id: 'codex:1', resource: 'agents/codex:1', status: {
+      tool: 'Codex', machine: 'Mac', state: 'waiting_for_you', task: 'Review\nmemro_sk_fake',
+    } },
+    { session_id: 'vscode:2', resource: 'shop/test.ts', intent: 'Writing tests', machine: 'PC' },
+    { ...held, resource: 'shop/old', released_at: 'now' },
+    { session_id: 'other', resource: 'inbox/codex:1', intent: 'message' },
+    { session_id: 'old', resource: 'shop/gone', expires_at: new Date(0).toISOString() },
+  ];
+  const sessions = boardSessions(rows);
+  assert.equal(sessionCount(rows), 2);
+  assert.deepEqual(sessions, [
+    { id: 'codex:1', tool: 'Codex', machine: 'Mac', state: 'waiting for you', task: 'Review [redacted]',
+      resources: ['shop/client/index.ts', 'shop/api/index.ts'] },
+    { id: 'vscode:2', tool: '', machine: 'PC', state: '', task: 'Writing tests', resources: ['shop/test.ts'] },
+  ]);
+});
+
+test('sidebar uses the first meaningful task across all holds when no heartbeat is present', () => {
+  const { boardSessions } = require('../dist/coordination.js');
+  const rows = [
+    { resource: 'shop/a', session_id: 'c:1', intent: '  ' },
+    { resource: 'shop/b', session_id: 'c:1', reason: 'Fix parser' },
+    { resource: 'shop/c', session_id: 'c:1', intent: 'Another task' },
+  ];
+  assert.equal(boardSessions(rows)[0].task, 'Fix parser');
+});

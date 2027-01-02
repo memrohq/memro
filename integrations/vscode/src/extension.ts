@@ -447,7 +447,11 @@ export function activate(context: vscode.ExtensionContext) {
     statusBarItem.tooltip = [warning || reason, summary].filter(Boolean).join('\n') || 'Memro';
   }
 
-  const provider = new MemoryWebviewProvider(context.extensionUri, () => getMcpClient());
+  const provider = new MemoryWebviewProvider(context.extensionUri, () => getMcpClient(), () => {
+    if (!enabled('checkOnOpen') && !enabled('autoClaimOnEdit')) return false;
+    void refresh();
+    return true;
+  });
   const editorSession = 'vscode:' + hostname().replace(/[^a-zA-Z0-9_.-]/g, '-').slice(0, 40) + '-' + randomUUID().slice(0, 8);
   const enabled = (option: string) => vscode.workspace.isTrusted && vscode.workspace.getConfiguration('memro').get<boolean>(option);
   const rootFor = (uri: vscode.Uri) => uri.scheme === 'file' && vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath;
@@ -542,7 +546,7 @@ export function activate(context: vscode.ExtensionContext) {
     const root = uri && rootFor(uri);
     const check = enabled('checkOnOpen') || (enabled('autoClaimOnEdit') && editor?.document.isDirty);
     if (!enabled('checkOnOpen') && !enabled('autoClaimOnEdit')) {
-      provider.updateActiveWork([]);
+      // The Agents tab owns its manual query when automatic checks are off.
       updateStatusBar();
       return;
     }
@@ -564,7 +568,7 @@ export function activate(context: vscode.ExtensionContext) {
         const to = held?.recipient;
         const actions = to ? ['Message the agent', 'View active work', 'Edit anyway'] : ['View active work', 'Edit anyway'];
         void vscode.window.showWarningMessage(warning, ...actions).then(async action => {
-          if (action === 'View active work') void vscode.commands.executeCommand('memro.memoryExplorer.focus');
+          if (action === 'View active work') void provider.showAgents();
           if (action !== 'Message the agent' || !to) return;
           const allowed = () => vscode.window.activeTextEditor === editor &&
             !!(enabled('checkOnOpen') || enabled('autoClaimOnEdit'));
@@ -585,7 +589,7 @@ export function activate(context: vscode.ExtensionContext) {
       }
     } catch {
       if (generation !== revision) return;
-      provider.updateActiveWork([]);
+      provider.updateActiveWork(undefined);
       updateStatusBar('', undefined, 'Coordination unavailable');
     }
   }

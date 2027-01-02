@@ -12,6 +12,10 @@ See who holds a file while you edit it. VS Code can use the local coordinator th
 6. With an offline coordinator running, click the session count in the status bar or run **Memro: Open Local Board**. The count groups live claims by session across the coordinator, just like `memro board --web`. One agent holding several files counts once. The warning stays visible in the status bar while the active file is held.
 7. To make your own edits visible, enable **Memro › Auto Claim On Edit**. Type in an unclaimed file, check the board in a second session, then save and check that the hold disappears.
 
+## Agents in the sidebar
+
+Open **Memro → Agents**, or choose **View active work** from a held-file warning. Each live session appears once with its machine, task, state and held paths when available. **Refresh agents** checks again. With Check On Open or Auto Claim On Edit enabled in a trusted workspace, the tab follows the same updates as the status bar and can work offline. Otherwise the tab asks the configured MCP server when opened or refreshed.
+
 ## Local board
 
 The command uses the same read-only, 15-minute ticket as `memro board --web`. It verifies the coordinator before requesting a ticket and opens the loopback page directly. No CLI subprocess, API key or additional server is needed. The Node and standalone Blood coordinators both work. Tickets are minted only on request. Keep the link private.
