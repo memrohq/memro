@@ -165,3 +165,68 @@ func (s *Server) coordinationSpendToday(w http.ResponseWriter, r *http.Request) 
 	}
 	writeRedactedJSON(w, http.StatusOK, totals)
 }
+
+// POST /coordination/spend/reserve sets a request's estimate aside before a
+// model gateway forwards it (#380); 402 when it doesn't fit. A later report
+// with the same reservation_id settles it; /release drops it.
+func (s *Server) coordinationSpendReserve(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok {
+		return
+	}
+	if !s.taskWriteAllowed(w, a) {
+		return
+	}
+	var req store.SpendRequest
+	if err := decodeRedactedJSON(body(r), &req); err != nil {
+		httpError(w, http.StatusBadRequest, "Invalid spend reservation")
+		return
+	}
+	req.AgentID = a.ID
+	req.PersonID = spendPersonID(a)
+	req.ReservationID = safeTaskText(req.ReservationID)
+	req.RunID = safeTaskText(req.RunID)
+	req.Project = safeTaskText(req.Project)
+	req.TaskID = safeTaskText(req.TaskID)
+	decision, err := s.store.ReserveSpend(r.Context(), coordinationScope(a), req)
+	if err != nil {
+		if errors.Is(err, store.ErrSpendValidation) {
+			httpError(w, http.StatusBadRequest, err.Error())
+		} else {
+			taskInternalError(w, "Failed to reserve spend", err)
+		}
+		return
+	}
+	status := http.StatusOK
+	if !decision.Allowed {
+		status = http.StatusPaymentRequired
+	}
+	writeRedactedJSON(w, status, decision)
+}
+
+// POST /coordination/spend/release drops the caller's reservation.
+func (s *Server) coordinationSpendRelease(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.taskAgent(w, r, agentFrom(r))
+	if !ok {
+		return
+	}
+	if !s.taskWriteAllowed(w, a) {
+		return
+	}
+	var req struct {
+		ReservationID string `json:"reservation_id"`
+	}
+	if err := decodeRedactedJSON(body(r), &req); err != nil {
+		httpError(w, http.StatusBadRequest, "Invalid spend release")
+		return
+	}
+	if err := s.store.ReleaseSpend(r.Context(), coordinationScope(a), a.ID, safeTaskText(req.ReservationID)); err != nil {
+		if errors.Is(err, store.ErrSpendValidation) {
+			httpError(w, http.StatusBadRequest, err.Error())
+		} else {
+			taskInternalError(w, "Failed to release spend", err)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
