@@ -18,7 +18,7 @@ priv service LocalClient {
 }
 
 // http.listen in the locked http package binds IPv4 loopback only.
-priv layer LoopbackListener(pid: u64): Listener needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Signals } {
+priv layer LoopbackListener(pid: u64, hostname: str): Listener needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Signals } {
     fn serve(port: u16, move dir: str, move token: str, move machine: str,
         move mem: Memory, move settings: Map<str, std.json.Value>) -> u8
         fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
@@ -32,7 +32,7 @@ priv layer LoopbackListener(pid: u64): Listener needs { std.sys.Net, std.sys.Pol
         settings.insert("machine_id", string(machine))
         if !commit(std.path.join(dir,"local.json"), settings) { return 6 }
         let days = retention_days(number(settings, "handoff_retention_days"))
-        let host = StoreHost { dir: move dir, token: move token, machine: move machine, pid, bound, days,
+        let host = StoreHost { dir: move dir, token: move token, machine: move machine, hostname:hostname.clone(), pid, bound, days,
             memory: std.sync.Shared.new_mutex(move mem),
             inbox: std.sync.Shared.new_mutex(Inbox {}),
             tickets: std.sync.Shared.new_mutex(BoardTickets {}) }
@@ -166,7 +166,8 @@ pub fn main() -> u8
                 return code
             }
         }
-        provide { std.sys.Signals.Live, std.tasks.PoolTasks, LoopbackListener(std.os.current_pid().to_u64()), LoopbackClient } {
+        let host = std.sys.Env.hostname() ?? ""
+        provide { std.sys.Signals.Live, std.tasks.PoolTasks, LoopbackListener(std.os.current_pid().to_u64(),std.text.ascii_lower_str(host)), LoopbackClient } {
             let status = run()?
             if status == 0 && args.len() == 1 && args[0] == "--init" {
                 std.sys.Stdio.write_out("Try a one-minute handoff in a private workspace with memro-blood tour.\n")?

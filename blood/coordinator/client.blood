@@ -257,7 +257,9 @@ priv fn edit(root: str, input: [u8], workspace: str, repo: str, mut blocked: str
         let path = label(note_field(result,"holder_resource"))
         let held = if path.is_empty() { label(resource) } else { path }
         let until = label(note_field(result,"expires_at"))
-        blocked = "Memro: $holder holds $held on this machine."
+        let name = label(note_field(result,"holder")).trim()
+        let display = if name.is_empty() || name == "local" { "Local agent" } else { name.clone() }
+        blocked = "Memro: $display holds $held (session $holder)."
         if !until.is_empty() { blocked.push(" Lease expires $until.") }
     }
     false
