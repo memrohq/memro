@@ -863,6 +863,15 @@ test("worktree ownership follows file holds, not a background process's folder (
   // Codex edited the files and holds them, so Codex may commit its own branch.
   const claims = [status("claude:preview"), status("codex:editor"), hold("codex:editor")];
   assert.equal(ownedWorktreeWrite({ command: "git add -A && git commit -m site", cwd: dir, sessionId: "codex:editor", claims }), null);
+  // A stale file hold must neither confer nor defeat the sole-editor exception.
+  const write = (...holds) => ownedWorktreeWrite({ command: "git add -A", cwd: dir, sessionId: "codex:editor", claims: [status("claude:preview"), ...holds] });
+  const live = { ...hold("codex:editor"), expires_at: new Date(Date.now() + 60000).toISOString() };
+  const peer = hold("claude:preview");
+  assert.equal(write(live, peer)?.owner, "claude:preview");
+  for (const stale of [{ released_at: new Date().toISOString() }, { expires_at: new Date(0).toISOString() }, { expires_at: "invalid" }]) {
+    assert.equal(write({ ...live, ...stale })?.owner, "claude:preview");
+    assert.equal(write(live, { ...peer, ...stale }), null);
+  }
   // The preview session, which edited nothing, is still kept out of Codex's work.
   assert.equal(ownedWorktreeWrite({ command: "git commit -m x", cwd: dir, sessionId: "claude:preview", claims })?.owner, "codex:editor");
   // Nobody holds files: the reported folder still decides, as before.

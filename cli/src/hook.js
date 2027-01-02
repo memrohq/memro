@@ -2949,8 +2949,7 @@ async function commitCheck(cfg, command, cwd, session) {
   const here = checkoutOf(staged.cwd);
   const mine = new Set(staged.files.map((f) => locate(f, staged.cwd).resource));
   const { claims = [] } = await call(cfg, "/coordination/active", undefined, session);
-  const ended = coordination.endedSessions(claims);
-  const liveClaims = claims.filter((c) => c.session_id && c.session_id !== session && !ended.has(c.session_id));
+  const liveClaims = coordination.liveGitClaims(claims).filter((c) => c.session_id && c.session_id !== session);
   if (!isPush && process.env.MEMRO_ALLOW_WIP_COMMIT !== "1") {
     const dir = path.join(memroHome(), ".memro", "hooks");
     const theirs = new Map();
@@ -2989,12 +2988,12 @@ async function commitCheck(cfg, command, cwd, session) {
     const pr = branch.match(/(?:^|[-_/])(?:pr-?|#)(\d+)(?:$|[-_/])/i)?.[1]
       || (branch ? (() => { try { return execFileSync("gh", ["pr", "list", "--head", branch, "--state", "open", "--json", "number", "--jq", ".[0].number"], { cwd: staged.cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 900 }).trim(); } catch { return ""; } })() : "");
     const files = [...info.files].slice(0, 20);
-    return `${pr && /^\d+$/.test(pr) ? `#${pr} ` : ""}${other}${branch ? ` on ${branch}` : ""} touches ${files.join(", ")}; rebase onto ${branch || "that branch"} before pushing`;
+    return `${pr && /^\d+$/.test(pr) ? `#${pr} ` : ""}${other}${branch ? ` on ${branch}` : ""} touches ${files.join(", ")}. If your work depends on those changes, rebase onto ${branch || "that branch"} before pushing`;
   });
   const verb = isPush ? "push" : /\bcommit\b/.test(command) ? "commit" : "add";
-  const detail = notes.join("; ");
+  const detail = notes.join(". ");
   if (isPush) log({ tool: "git", session, outcome: "push-overlap-warned", resource: [...mine].join(",").slice(0, 500), holder: [...overlaps.keys()].join(",").slice(0, 500), holders: holderDetails(liveClaims.filter((c) => overlaps.has(c.session_id))).map(({ session, state }) => ({ session, state })), term: detail.slice(0, 500) });
-  return { warn: `Memro: this ${verb} overlaps active work in another checkout: ${detail}. Split the files so each branch owns separate work if rebasing would combine unrelated changes.` };
+  return { warn: `Memro detected file overlap with another checkout during git ${verb}. Compare the edits first, as they may touch separate functions. ${detail}.` };
 }
 
 function filesPushed(command, cwd) {
