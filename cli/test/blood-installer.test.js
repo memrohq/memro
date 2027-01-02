@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { spawnSync } from "node:child_process";
+import { spawnSync } from "../src/child.js";
 import { fileURLToPath } from "node:url";
 import { bloodAsset } from "../src/blood-download.js";
 
