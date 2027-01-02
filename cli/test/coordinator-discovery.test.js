@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 import { createHmac } from "node:crypto";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { watchCoordinators } from "../test-support/coordinator.js";
 import { spawnSync } from "../src/child.js";
 import { acquireWriter } from "../src/light-store.js";
 import { discoverCoordinator } from "../src/coordinator-discovery.js";
@@ -161,4 +164,53 @@ test("a stale listener cannot block an explicit port override or receive the tok
   assert.equal(target.port, 49002);
   assert.equal(probes[0][0], "49001");
   assert.ok(probes.every(([, headers]) => headers === undefined));
+});
+
+for (const occupied of [false, true]) {
+  test("signed-in discovery with a reused PID and " + (occupied ? "an occupied port" : "a free port"), async t => {
+    const { home, file } = temporaryProfile(t);
+    const server = createServer((req, res) => res.writeHead(404).end());
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const port = server.address().port;
+    const drain = watchCoordinators(home);
+    try {
+      // The previous daemon's PID belongs to this test, which must not
+      // suppress a launch. All cloud requests stay on the fixture server.
+      fs.writeFileSync(file, JSON.stringify({ enabled: true, pid: process.pid, port, token: "fixture" }));
+      fs.writeFileSync(path.join(home, ".memro", "credentials.json"), JSON.stringify({
+        api_url: "http://127.0.0.1:" + port, api_key: "fixture",
+      }));
+      const env = { HOME: home, USERPROFILE: home, MEMRO_HOME: home, SystemRoot: process.env.SystemRoot,
+        MEMRO_LOCAL_PORT: occupied ? String(port) : "0", MEMRO_KEYCHAIN: "off" };
+      let launches = 0;
+      const start = () => {
+        launches++;
+        return fileURLToPath(new URL("../src/local.js", import.meta.url));
+      };
+      const result = discoverCoordinator(start, { localOnly: false, env });
+      if (occupied) await assert.rejects(result, { code: "unreachable" });
+      else {
+        const target = await result;
+        const health = await (await fetch(target.url + "/health")).json();
+        assert.equal(health.offline_only, false);
+        assert.notEqual(health.pid, process.pid);
+        assert.equal(health.pid, JSON.parse(fs.readFileSync(file)).pid);
+      }
+      assert.equal(launches, 1);
+      assert.equal(fs.existsSync(path.join(home, ".memro", "local-writer.sqlite")), false);
+    } finally {
+      await drain();
+      server.close();
+      server.closeAllConnections();
+    }
+  });
+}
+
+test("a failed signed-in launch without a bind conflict is not a firewall diagnosis", async t => {
+  const { file } = temporaryProfile(t);
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, port: 49001, token: "fixture" }));
+  t.mock.method(globalThis, "fetch", async () => { throw Error("refused"); });
+  await assert.rejects(discoverCoordinator(() => { throw Error("launch denied"); }, { localOnly: false }),
+    { code: "not_running" });
 });
