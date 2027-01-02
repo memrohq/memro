@@ -28,3 +28,19 @@ Only local symbol metadata reaches the matcher. A fourth entry in a use row
 can name the caller file. Both matchers ignore same-file edges. Caller text
 and caller paths from this check are never added to the shared heartbeat.
 The warning is advisory. Normal file claims still run.
+
+### One check for an export and its download
+
+With `MEMRO_FAST_CONFLICTS=1`, the offline Node and standalone Blood edit
+hooks can suggest one person to check a download across two files. For
+example, when different sessions hold `db/invoice_export.sql` and
+`web/invoiceDownload.mjs`, check that the filename and the contents refer
+to the same invoice. The lowest session ID in lexical order is the
+suggested owner. The hooks do not run the check or assign a task.
+
+The hint uses live local file leases in the same repository namespace.
+Set `MEMRO_REPO` for the standalone hook. The matcher looks for complementary
+operations and one unambiguous artifact in each filename. It skips multi-file
+edits and snapshots over 500 rows. It reads no peer source, intent or notes.
+This filename heuristic supplements the symbol warnings and never grants
+or blocks an edit.

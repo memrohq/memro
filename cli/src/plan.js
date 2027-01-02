@@ -160,8 +160,9 @@ const SESSION = /^[\w.@-]+(?::[\w.@-]+)*$/;
 
 // A shared word alone is weak evidence. Require both a named artifact and
 // complementary operations. These are suggestions, never duplicate-work hits.
+const downloadJourney = [/^(export|exported|exporter|exporting|contents|generate|generated)$/, /^(download|downloaded|downloader|filename|filenames)$/, "verify the filename and contents of the same download"];
 const journeys = [
-  [/^(export|exported|exporter|exporting|contents|generate|generated)$/, /^(download|downloaded|downloader|filename|filenames)$/, "verify the filename and contents of the same download"],
+  downloadJourney,
   [/^(serialize|serializer|encode|encoder)$/, /^(deserialize|deserializer|decode|decoder)$/, "round-trip the same record through both changes"],
   [/^(save|write|persist)$/, /^(load|read|restore)$/, "read back the same record after saving it"],
 ];
@@ -187,6 +188,35 @@ function signals(title, paths) {
     }
   }
   return result;
+}
+
+// The live edit hook sees individual leases, not a whole plan. Only use
+// the export/download pair with one named artifact per file. No titles,
+// intents, source text or paths from other sessions enter the hint.
+function downloadSignal(file) {
+  if (typeof file !== "string" || !/^[a-zA-Z._-]{1,128}\.[a-zA-Z0-9]+$/.test(path.posix.basename(file))) return;
+  const found = [...signals("", [file]).values()].filter(s => s.check === downloadJourney[2]);
+  if (found.length === 1 && found[0].roles !== 3) return found[0];
+}
+
+export function liveDownloadCheck(claims, session, { repo, files, repoID }, now = Date.now()) {
+  if (!validSession(session) || !repo || files.length !== 1 || !Array.isArray(claims) || claims.length > 500) return "";
+  const mine = downloadSignal(files[0]);
+  if (!mine) return "";
+  let owner = session, paired = false;
+  for (const row of claims) {
+    const peer = row?.session_id;
+    if (!validSession(peer) || peer === session || row.agent !== "local" || !row.lease_id || row.released_at || !(Date.parse(row.expires_at) > now) ||
+        (row.repo_id || "") !== repoID || typeof row.resource !== "string" ||
+        !row.resource.startsWith(repo + "/")) continue;
+    const file = row.resource.slice(repo.length + 1);
+    if (pathsOverlap(files[0], file)) continue;
+    const other = downloadSignal(file);
+    if (other?.word !== mine.word) continue;
+    if (peer < owner) owner = peer;
+    if (other.roles !== mine.roles) paired = true;
+  }
+  return paired ? `Memro: related ${mine.word} work. One shared contract check (suggested owner ${owner}): ${mine.check}.` : "";
 }
 
 const validSession = s => typeof s === "string" && s.length <= 80 && SESSION.test(s);

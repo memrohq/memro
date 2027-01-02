@@ -1,0 +1,68 @@
+// Copyright 2027 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+// The export/download subset of cli/src/plan.js. Match one artifact in
+// one basename. Never open a peer's path or read its intent or task.
+priv fn download_signal(path: str, ignore: Set<str>) -> Option<(str,bool)> {
+    let parts = path.split("/")
+    let name = parts[parts.len()-1]
+    let ext = name.split(".")
+    if ext.len() < 2 || ext[ext.len()-1].is_empty() { return .None }
+    let suffix = ext[ext.len()-1]
+    for c in suffix.chars() { if c > 127 || !std.text.is_ascii_alnum(c.to_u8()) { return .None } }
+    let n = name.len()-suffix.len()-1
+    if n == 0 || n > 128 { return .None }
+    let words = ""
+    let lower = false
+    for c in name[0..n].chars() {
+        let upper = c >= 65 && c <= 90
+        if lower && upper { words.push(" ") }
+        lower = c >= 97 && c <= 122
+        if !lower && !upper && c != 45 && c != 46 && c != 95 { return .None }
+        std.text.push_char(mut words,c)
+    }
+    let artifact = ""
+    let producer = false
+    let consumer = false
+    for w in context_words(words) {
+        if w == "export" || w == "exported" || w == "exporter" || w == "exporting" || w == "contents" || w == "generate" || w == "generated" { producer = true }
+        else if w == "download" || w == "downloaded" || w == "downloader" || w == "filename" || w == "filenames" { consumer = true }
+        else if w.len() >= 4 && w.len() <= 40 && !ignore.contains(w) {
+            if !artifact.is_empty() && artifact != w { return .None }
+            artifact = w.clone()
+        }
+    }
+    if producer == consumer || artifact.is_empty() { return .None }
+    .Some((artifact,producer))
+}
+
+// Called only after a successful edit claim. Standalone edit leases use
+// the MEMRO_REPO resource prefix and have no Git remote ID.
+priv fn download_advice(server: Endpoint, who: str, repo: str, file: str) -> str needs { LocalClient, std.sys.Clock } {
+    let ignore = context_tokens("test tests spec unit integration check verify ensure keep preserve file files name title data model service handler controller helper utils index main client server frontend backend browser python node javascript typescript json html with from into when this that should user serialize serializer encode encoder deserialize deserializer decode decoder save write persist load read restore")
+    let mine = download_signal(std.text.replace(file,"\\","/"),ignore) ?? return ""
+    let board = LocalClient.exchange(server,"/coordination/active","")
+    let rows = board.get("claims") ?? return ""
+    if !rows.is_array() || rows.len() > 500 { return "" }
+    let now = std.time.wall_ns()
+    let owner = who.clone()
+    let paired = false
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? continue
+        let peer = note_field(row,"session_id")
+        let path = note_field(row,"resource")
+        if peer == who || peer.len() > 80 || !board_recipient(peer) || peer.starts_with(":") || peer.ends_with(":") || peer.contains("::") ||
+            !path.starts_with("$repo/") || !note_field(row,"repo_id").is_empty() || note_field(row,"agent") != "local" ||
+            note_field(row,"lease_id").is_empty() || !note_field(row,"released_at").is_empty() { continue }
+        let expiry = std.time.parse_rfc3339(note_field(row,"expires_at")) ?? continue
+        if expiry.ns <= now { continue }
+        let other = download_signal(path,ignore) ?? continue
+        if other.0 != mine.0 { continue }
+        if peer < owner { owner = peer.clone() }
+        if other.1 != mine.1 { paired = true }
+    }
+    if !paired { return "" }
+    "Memro: related ${mine.0} work. One shared contract check (suggested owner $owner): verify the filename and contents of the same download."
+}

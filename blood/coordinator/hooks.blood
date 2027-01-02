@@ -169,6 +169,13 @@ priv fn native_hook(root: str, input: [u8], base: str, repo: str) -> u8 needs { 
             }
         }
     }
+    if event == "PreToolUse" && !shell && !repo.is_empty() && std.sys.Env.var("MEMRO_FAST_CONFLICTS") == .Some("1") {
+        let hint = download_advice(server,who,repo,note_field(args,"file_path"))
+        if !hint.is_empty() {
+            if !context.is_empty() { context.push("\n") }
+            context.push(hint)
+        }
+    }
     if event == "PreToolUse" && shell { context.push(git_advice(note_field(args,"command"),server,who,repo)) }
     if !context.is_empty() && (event == "PreToolUse" || event == "UserPromptSubmit" || event == "SessionStart") {
         std.sys.Stdio.write_out("{\"hookSpecificOutput\":{\"hookEventName\":${std.json.encode(event)},\"additionalContext\":${std.json.encode(context)}}}\n")?
