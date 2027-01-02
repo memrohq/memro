@@ -1,12 +1,13 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { readLocal } from "./local.js";
 
-const usage = "Usage: memro migration claim DIR [NUMBER] | renew|release|merge DIR NUMBER LEASE_ID --from SESSION";
+const usage = (cmd = cliCommand()) => `Usage: ${cmd} migration claim DIR [NUMBER] | renew|release|merge DIR NUMBER LEASE_ID --from SESSION`;
 
 function streamPart(value) {
   if (process.platform !== "win32") return value;
@@ -42,7 +43,7 @@ export async function migrationCommand(opts, session) {
   const [op, dir, raw, lease_id] = opts.args;
   const claim = op === "claim";
   if (!dir || (claim ? ![2,3].includes(opts.args.length) :
-      !["release","renew","merge"].includes(op) || opts.args.length !== 4 || !lease_id)) throw Error(usage);
+      !["release","renew","merge"].includes(op) || opts.args.length !== 4 || !lease_id)) throw Error(usage());
   if (!session?.trim() || session === "user") throw Error("Supply a distinct --from SESSION or MEMRO_SESSION.");
   const minutes = Number(opts.minutes ?? 15);
   if (!Number.isInteger(minutes) || minutes < 1 || minutes > 120) throw Error("--minutes must be 1 to 120.");

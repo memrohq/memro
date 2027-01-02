@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import crypto from "node:crypto";
 import { execFile, execFileSync } from "./child.js";
 import { memroHome } from "./home.js";
@@ -286,7 +287,7 @@ export function planPrompt({ claims = [], paths = [], session = "", repo = "", r
   // With no paths named it hears nothing: its edits are claimed as it makes them (#492).
   const notes = [];
   if (inferred) {
-    const hint = "If you'll work elsewhere, update it with `npx memro-cli plan <paths...>`; files stay free to edit.";
+    const hint = `If you'll work elsewhere, update it with \`${cliCommand()} plan <paths...>\`; files stay free to edit.`;
     const names = normalizePlanPaths(paths).join(", ");
     notes.push(showHint(hint) ? `Memro noted the paths this task names as your plan, so other agents see them: ${names}. ${hint}`
       : `Memro plan: ${names}`);
@@ -295,7 +296,7 @@ export function planPrompt({ claims = [], paths = [], session = "", repo = "", r
     const details = row.overlaps.map((x) => x.planned === x.with_path
       ? oneLine(x.planned) : `${oneLine(x.planned)} overlaps ${oneLine(x.with_path)}`).join(", ");
     const who = oneLine(row.session), branch = oneLine(row.branch);
-    const reply = SESSION.test(who) && who.length <= 80 && !who.startsWith("plan:") ? ` Coordinate with \`memro send ${who} "<message>"\`.` : "";
+    const reply = SESSION.test(who) && who.length <= 80 && !who.startsWith("plan:") ? ` Coordinate with \`${cliCommand()} send ${who} "<message>"\`.` : "";
     const what = row.plan && row.changed ? "has overlapping plans and active edits"
       : row.changed ? "is already changing overlapping files"
       : row.plan ? "is planning overlapping files" : "has an overlapping claim";

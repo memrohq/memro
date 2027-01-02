@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import { stripVTControlCharacters } from "node:util";
 import { spawnSync } from "./child.js";
@@ -103,7 +104,7 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
         const lines = overlapLines(data.overlaps);
         throw new Error(["Possible duplicate work. Check the existing work before assigning another task.", ...lines].join("\n"));
       }
-      if (response.status === 409 && data?.error === "stale_attempt") throw new Error(`Task attempt changed to ${data.current_attempt_id || "a newer attempt"}; run \`memro task show ${route.split("/")[1]}\` and retry with the current attempt.`);
+      if (response.status === 409 && data?.error === "stale_attempt") throw new Error(`Task attempt changed to ${data.current_attempt_id || "a newer attempt"}; run \`${cliCommand()} task show ${route.split("/")[1]}\` and retry with the current attempt.`);
       if (response.status === 403 && data?.error === "human_session_required") throw new Error("This action needs a signed-in human session; an agent API key cannot answer, review, or recover a task.");
       if (response.status === 400 && data?.error === "dependency_cycle") throw new Error(`Task dependency cycle: ${(data.path || []).join(" -> ")}`);
       throw new Error(data?.message || data?.error || `Memro API returned ${response.status}`);
@@ -112,7 +113,7 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
   };
   const humanKey = () => {
     const token = humanToken;
-    if (!token) throw new Error("This needs you signed in as yourself: run `npx memro-cli login` (or set MEMRO_HUMAN_SESSION_TOKEN). Agent API keys cannot answer, review or recover tasks.");
+    if (!token) throw new Error(`This needs you signed in as yourself: run \`${cliCommand()} login\` (or set MEMRO_HUMAN_SESSION_TOKEN). Agent API keys cannot answer, review or recover tasks.`);
     return token;
   };
 
@@ -124,13 +125,13 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
         !/^[a-z][a-z0-9_-]*:[\w-]+$/i.test(expected) || /^(any|key|person|sig):/i.test(expected) ||
         task.state !== "ready" || task.attempt || !/^tsk_\w+$/.test(task.id)) return task;
     try { if (await onAssigned(task)) return task; } catch { /* still assigned */ }
-    warn("Assigned but not started. Check the Tasks tab in memro board.");
+    warn(`Assigned but not started. Check the Tasks tab in ${cliCommand()} board.`);
     return task;
   };
 
   if (verb === "add") {
     const title = args.shift();
-    if (!title || title.startsWith("--")) throw new Error('Usage: memro task add "<title>" --repo <repo> [--base <branch|commit>] --brief <text|@file> [--after <id|pr:repo#n>] [--paths a,b] [--assign <session|person:UUID|any:codex|any:claude>] [--review human|agent|none]');
+    if (!title || title.startsWith("--")) throw new Error(`Usage: ${cliCommand()} task add "<title>" --repo <repo> [--base <branch|commit>] --brief <text|@file> [--after <id|pr:repo#n>] [--paths a,b] [--assign <session|person:UUID|any:codex|any:claude>] [--review human|agent|none]`);
     const options = {};
     for (let i = 0; i < args.length; i++) {
       const name = args[i];
@@ -204,7 +205,7 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
   if (verb === "assign") {
     const id = args.shift();
     const assignee = args.shift();
-    if (!id || !assignee || assignee.startsWith("--")) throw new Error("Usage: memro task assign <id> <assignee> [--machine <name>]");
+    if (!id || !assignee || assignee.startsWith("--")) throw new Error(`Usage: ${cliCommand()} task assign <id> <assignee> [--machine <name>]`);
     let machine;
     for (let i = 0; i < args.length; i++) {
       if (args[i] !== "--machine") throw new Error(`Unexpected task assign argument: ${args[i]}`);
@@ -245,9 +246,9 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
   }
 
   const id = args.shift();
-  if (!id) throw new Error(`Usage: memro task ${verb || "<list|show|answer|approve|changes>"} <id> [value]`);
+  if (!id) throw new Error(`Usage: ${cliCommand()} task ${verb || "<list|show|answer|approve|changes>"} <id> [value]`);
   if (verb === "suggest") {
-    if (args.length || !/^tsk_[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Usage: memro task suggest <id>");
+    if (args.length || !/^tsk_[a-zA-Z0-9_-]+$/.test(id)) throw new Error(`Usage: ${cliCommand()} task suggest <id>`);
     const result = await call(`/${encodeURIComponent(id)}?suggest=true`);
     if (!Array.isArray(result?.suggestions)) throw new Error("This server does not support task suggestions.");
     out(result);
@@ -266,7 +267,7 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
   };
   if (verb === "link") {
     const url = args.shift();
-    if (!url || !PR_URL.test(url)) throw new Error("Usage: memro task link <id> <https://github.com/owner/repo/pull/N>");
+    if (!url || !PR_URL.test(url)) throw new Error(`Usage: ${cliCommand()} task link <id> <https://github.com/owner/repo/pull/N>`);
     const result = await call(`/${encodeURIComponent(id)}`, { method: "PUT", json: { pr_url: url } });
     out(result);
     return result;
@@ -289,7 +290,7 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
     return receipt;
   };
   if (verb === "retry-decisions") {
-    if (args.length || !/^tsk_\w+$/.test(id)) throw new Error("Usage: memro task retry-decisions <id>");
+    if (args.length || !/^tsk_\w+$/.test(id)) throw new Error(`Usage: ${cliCommand()} task retry-decisions <id>`);
     const task = await call(`/${id}`);
     if (!["completed", "cancelled"].includes(task?.state)) throw new Error("Only a finished task can retry saving decisions.");
     const saved = await saveDecisions(true);
@@ -312,7 +313,7 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
     if (/^tsk_\w+$/.test(id)) {
       try { await saveDecisions(false); }
       catch {
-        warn(`Task ${id} finished, but saving its decisions was not confirmed. Retry in this repository with \`memro task retry-decisions ${id}\`.`);
+        warn(`Task ${id} finished, but saving its decisions was not confirmed. Retry in this repository with \`${cliCommand()} task retry-decisions ${id}\`.`);
       }
     }
     out(result);
@@ -320,7 +321,7 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
   }
   if (verb === "answer") {
     const answer = args.join(" ").trim();
-    if (!answer) throw new Error('Usage: memro task answer <id> "<text>"');
+    if (!answer) throw new Error(`Usage: ${cliCommand()} task answer <id> "<text>"`);
     const requestKey = humanKey();
     const attempt_id = await currentAttemptID();
     const result = await call(`/${encodeURIComponent(id)}/answer`, { method: "POST", json: { answer, attempt_id }, key: requestKey });
@@ -344,7 +345,7 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
     if (!args.length) {
       const preview = await call(`/${encodeURIComponent(id)}/recover`);
       if (preview.suggest_retry === true && /^tsk_[a-zA-Z0-9]+$/.test(id) && /^att_[a-zA-Z0-9]+$/.test(preview.attempt_id)) {
-        preview.retry_command = `memro task recover ${id} --action retry --attempt-id ${preview.attempt_id}`;
+        preview.retry_command = `${cliCommand()} task recover ${id} --action retry --attempt-id ${preview.attempt_id}`;
       }
       out(preview);
       return preview;
@@ -359,7 +360,7 @@ export async function taskCommand(argv, { api, key, onAssigned, cwd = process.cw
       else if (name === "--note") note = value;
       else throw new Error(`Unexpected task recover argument: ${name}`);
     }
-    if (!["retry", "resume", "cancel"].includes(action) || !attemptId) throw new Error("Usage: memro task recover <id> --action retry|resume|cancel --attempt-id <id> [--note <text>]");
+    if (!["retry", "resume", "cancel"].includes(action) || !attemptId) throw new Error(`Usage: ${cliCommand()} task recover <id> --action retry|resume|cancel --attempt-id <id> [--note <text>]`);
     const result = await call(`/${encodeURIComponent(id)}/recover`, { method: "POST", json: { action, attempt_id: attemptId, ...(note ? { note } : {}) }, key: humanKey() });
     out(result);
     return result;

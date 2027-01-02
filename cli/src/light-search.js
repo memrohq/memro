@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -39,11 +40,11 @@ export function lightSetupSummary(file) {
     case "keywords": return {
       label: "Local memory · keyword search matches words and may miss paraphrases. " +
         "Download the local model for semantic search with " +
-        `npx memro-cli embeddings use local --model ${localProfile.model} --yes`,
+        `${cliCommand()} embeddings use local --model ${localProfile.model} --yes`,
     };
     case "local": return { label: "Local memory · on-device model selected" };
     case "ollama": return { label: "Local memory · local Ollama selected" };
-    default: return { invalid: true, label: "Cannot verify search settings. Run npx memro-cli connect." };
+    default: return { invalid: true, label: `Cannot verify search settings. Run ${cliCommand()} connect.` };
   }
 }
 
@@ -52,7 +53,7 @@ export function lightSearchStatus(file) {
   if (!sqliteAvailable()) return sqliteMessage;
   const { provider, profile } = savedSearch(file);
   if (provider === "keywords") return "Light search is configured for keywords only.";
-  if (!profile) return "Cannot read Light search settings. Run memro connect to choose a search option.";
+  if (!profile) return `Cannot read Light search settings. Run ${cliCommand()} connect to choose a search option.`;
   // A configured Ollama model is external input. Do not print arbitrary
   // settings, provider credentials or note content in terminal diagnostics.
   const label = provider === "ollama" ? "Ollama" : provider + " · " + profile.model;
@@ -63,11 +64,11 @@ export function lightSearchStatus(file) {
     const status = modelFilesStatus(modelDir(path.dirname(file), profile.model), profile.assets);
     prefix += status === "verified" ? "On-device model files verified.\n"
       : "On-device model files " + status + ". Memro uses keywords if the model cannot load.\n" +
-        "Restore with npx memro-cli embeddings use local --model " + profile.model + "\n";
+        `Restore with ${cliCommand()} embeddings use local --model ` + profile.model + "\n";
   }
   let counts;
   try { counts = lightCoverage(file, profile); }
-  catch { return prefix + "Cannot read the local index. Run memro doctor."; }
+  catch { return prefix + `Cannot read the local index. Run ${cliCommand()} doctor.`; }
   if (!counts) return prefix + "No local index yet.";
   return prefix + counts.ready + " of " + counts.total + " notes indexed" +
     (counts.failed ? " · " + counts.failed + " failed" : "") +

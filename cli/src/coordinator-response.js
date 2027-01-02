@@ -1,6 +1,7 @@
 // Copyright 2027 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 // The coordinator can commit after the caller stops waiting. Never turn
 // uncertainty into a fresh mutation or a write to another coordinator.
 export class CoordinatorError extends Error {
@@ -20,7 +21,7 @@ export function pendingOperation(route, body) {
     message = "Could not confirm the save. It may have completed. " +
       (typeof id === "string" && uuid.test(id)
         ? "Retry only the identical save with the original save_id " + id + "."
-        : "Check memro recall before retrying. Do not repeat the save automatically.");
+        : `Check ${cliCommand()} recall before retrying. Do not repeat the save automatically.`);
   } else if (route === "/coordination/intent") {
     message = "The message may have been queued. Check delivery before sending again.";
   } else {
@@ -51,7 +52,7 @@ export async function coordinatorFetch(url, options, route, body, send = fetch) 
     throw new CoordinatorError("queue_full", "The local coordinator is busy. The request was not accepted. Wait at least a second before trying again.");
   }
   if (detail?.code === "sqlite_required") {
-    throw new CoordinatorError("sqlite_required", "Your offline notes need Node 22.13 or newer with node:sqlite enabled. After updating, run memro local off and memro local on when agents are idle.");
+    throw new CoordinatorError("sqlite_required", `Your offline notes need Node 22.13 or newer with node:sqlite enabled. After updating, run ${cliCommand()} local off and ${cliCommand()} local on when agents are idle.`);
   }
   if (write) throw pendingOperation(route, body);
   throw new CoordinatorError("unavailable", "Local data is temporarily unavailable. Try again shortly.");

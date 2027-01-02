@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import { generateKeyPairSync } from "node:crypto";
 import { spawn } from "./child.js";
 import fs from "node:fs";
@@ -171,7 +172,7 @@ export async function sshCommand(opts, { api, token }) {
       blocks.push(sshConfigBlock(workspace, identity));
     }
     const config = writeConfig(blocks);
-    console.log(`Added ${blocks.length} hosted workspace(s) to ${config}. Certificates expire in one hour; run \`npx memro-cli ssh --config\` to refresh.`);
+    console.log(`Added ${blocks.length} hosted workspace(s) to ${config}. Certificates expire in one hour; run \`${cliCommand()} ssh --config\` to refresh.`);
     return;
   }
   const workspace = workspaceMatch(workspaces, opts.args[0]);

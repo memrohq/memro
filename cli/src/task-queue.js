@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 // ADR 0054. This command plans integration. It never grants approval or publishes.
+import { cliCommand } from "./workspace.js";
 import { spawnSync } from "./child.js";
 import { pinnedImage } from "./queue-verify.js";
 import { createHash } from "node:crypto";
 
 const list = value => Array.isArray(value) ? value : [];
-const usage = "Usage: memro task queue --repo owner/repo [--target main] [--task-repo <id>] [--check | --replay <new-dir> [--after-merge <PR>] [--verify-image sha256:<id>]]";
+const usage = (cmd = cliCommand()) => `Usage: ${cmd} task queue --repo owner/repo [--target main] [--task-repo <id>] [--check | --replay <new-dir> [--after-merge <PR>] [--verify-image sha256:<id>]]`;
 
 // GitHub can report the base as it was at the last PR event. Look up the
 // target ref separately so a rehearsal cannot silently use yesterday's tip.
@@ -43,24 +44,24 @@ export async function taskQueue(args, { api, key, cwd, fetchImpl, readPRs = open
   const flags = new Map();
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
-    if (!["--repo", "--target", "--task-repo", "--check", "--replay", "--verify-image", "--after-merge"].includes(flag) || flags.has(flag)) throw new Error(usage);
+    if (!["--repo", "--target", "--task-repo", "--check", "--replay", "--verify-image", "--after-merge"].includes(flag) || flags.has(flag)) throw new Error(usage());
     const value = flag === "--check" ? true : args[++i];
-    if (!value || String(value).startsWith("-")) throw new Error(usage);
+    if (!value || String(value).startsWith("-")) throw new Error(usage());
     flags.set(flag, value);
   }
-  if (flags.has("--check") && flags.has("--replay")) throw new Error(usage);
+  if (flags.has("--check") && flags.has("--replay")) throw new Error(usage());
   const after = flags.get("--after-merge");
-  if (after && (!flags.has("--replay") || !/^[1-9]\d*$/.test(after) || !Number.isSafeInteger(Number(after)))) throw new Error(usage);
+  if (after && (!flags.has("--replay") || !/^[1-9]\d*$/.test(after) || !Number.isSafeInteger(Number(after)))) throw new Error(usage());
   const image = flags.get("--verify-image");
-  if (image && (!flags.has("--replay") || !pinnedImage(image))) throw new Error(usage);
+  if (image && (!flags.has("--replay") || !pinnedImage(image))) throw new Error(usage());
   const repo = (flags.get("--repo") || "").toLowerCase();
-  if (!/^[\w-]+\/[\w.-]+$/.test(repo) || /^\.+$/.test(repo.split("/")[1])) throw new Error(usage);
+  if (!/^[\w-]+\/[\w.-]+$/.test(repo) || /^\.+$/.test(repo.split("/")[1])) throw new Error(usage());
   // Same canonical host/path as repoIdentity, independent of the caller's checkout.
   const repoID = createHash("sha256").update("github.com/" + repo.replace(/\.git$/, "")).digest("hex");
   const taskRepo = flags.get("--task-repo") || repoID;
   const target = flags.get("--target") || "main";
   if (target.split("/").some(part => !part || part === "." || part === "..") ||
-      spawnSync("git", ["check-ref-format", "refs/heads/" + target]).status !== 0) throw new Error(usage);
+      spawnSync("git", ["check-ref-format", "refs/heads/" + target]).status !== 0) throw new Error(usage());
   const tasks = await call("?repo=" + encodeURIComponent(taskRepo));
   if (!Array.isArray(tasks?.tasks)) throw new Error("Missing task inventory.");
   const { prs, targetTip, merged } = await readPRs(repo, target, after ? Number(after) : undefined);

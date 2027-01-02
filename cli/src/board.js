@@ -3,6 +3,7 @@
 
 // Read-only views of reconciled agentRows. No process probes, Git calls or
 // age-based state transitions: a quiet terminal can still be alive.
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import { stripVTControlCharacters } from "node:util";
 import os from "node:os";
@@ -142,7 +143,7 @@ function hookInfo(hooks, expected) {
   const different = build.test(expected) && reported.some((h) => h.startsWith(current + "+") && h !== expected);
   if (missing) reported.push("unverified");
   const warning = older ? "out of date" : different ? "different build" : "";
-  const advice = warning || missing ? " · run npx memro-cli connect there" : "";
+  const advice = warning || missing ? ` · run ${cliCommand()} connect there` : "";
   return ["hook " + reported.join(", "), warning].filter(Boolean).join(" · ") + advice;
 }
 
@@ -207,7 +208,7 @@ export function renderAgents(rows, now = Date.now()) {
   const result = groups(rows, false).map((agents) => [heading(agents, now),
     ...agents.map((agent) => renderAgent(agent, now))].join("\n")).join("\n\n") || "No agents are active right now.";
   return [...rows.values()].some((item) => !item.status && item.files.length)
-    ? result + "\n\nFile claims remain until released or expired. Use `memro release <file>` to free a stale claim." : result;
+    ? result + `\n\nFile claims remain until released or expired. Use \`${cliCommand()} release <file>\` to free a stale claim.` : result;
 }
 
 // Hooks publish the same overlap to both sessions. Group reciprocal reports

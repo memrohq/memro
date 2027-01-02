@@ -1,11 +1,12 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 // Confirmation is bound to a specific server preview. In particular --yes
 // must never authorize sharing a new or changed selection of personal facts.
 export async function share(args, api, token, request, out = console.log) {
-  if (!token) throw Error("Run memro login before sharing memories.");
-  const usage = "Choose one selection: memro share --team <id> (--project <id> | --topic <topic> | --all) [--confirm <preview>] or --undo <batch>.";
+  if (!token) throw Error(`Run ${cliCommand()} login before sharing memories.`);
+  const usage = `Choose one selection: ${cliCommand()} share --team <id> (--project <id> | --topic <topic> | --all) [--confirm <preview>] or --undo <batch>.`;
   const options = new Map();
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
@@ -26,7 +27,7 @@ export async function share(args, api, token, request, out = console.log) {
   if (json.undo) return out(`Returned ${data.count} memories to personal scope.`);
   if (json.confirm) {
     out(`Shared ${data.count} memories with ${team}.`);
-    if (data.batch_id) out(`Undo with memro share --team ${team} --undo ${data.batch_id}`);
+    if (data.batch_id) out(`Undo with ${cliCommand()} share --team ${team} --undo ${data.batch_id}`);
     return;
   }
   out(`Preview for ${team} · ${data.count} eligible memories. Nothing shared yet.`);

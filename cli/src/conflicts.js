@@ -11,7 +11,7 @@ import { withReceiptLock } from "./inbox-seen.js";
 import { primaryBranch, readState, setConflicts as persistConflicts, worktreePaths, worktreeStatusArgs, writeState } from "./status.js";
 import { encodePlan, firstPlanPrompt, promptPlans, planPrompt, planRepoKey } from "./plan.js";
 import { appendLog, memroHome } from "./home.js";
-import { orcaCli, runOrca, sessionMatches } from "./workspace.js";
+import { cliCommand, orcaCli, runOrca, sessionMatches } from "./workspace.js";
 
 const MAX_FILES = 100;
 const MAX_RANGES = 20;
@@ -1201,7 +1201,7 @@ export function conflictAdvice(session, notices, acknowledge) {
         if (seen.get(peer) === signature) continue;
         seen.delete(peer);
         seen.set(peer, signature);
-        notes.push(`Memro predicts a conflict with ${peer}${branch ? ` (${branch})` : ""} in ${details}. Coordinate via memro send if needed and rerun tests after rebasing.`);
+        notes.push(`Memro predicts a conflict with ${peer}${branch ? ` (${branch})` : ""} in ${details}. Coordinate via ${cliCommand()} send if needed and rerun tests after rebasing.`);
       }
       if (notes.length) {
         fs.writeFileSync(tmp, JSON.stringify([...seen].slice(-200)), { mode: 0o600 });
@@ -1338,7 +1338,7 @@ export async function onToolStart(input, { cfg, session, tool = "claude-code" } 
         permissionDecisionReason: "Memro: this worktree belongs to live agent " + owner.owner
           + (owner.branch ? " (" + owner.branch + ")" : "") + ". Git " + owner.operation
           + " needs the user's approval before another session can change this worktree."
-          + (permissionDecision === "deny" ? " Ask the user; to approve, they run: npx memro-cli allow \"" + root + "\" (allows it for 10 minutes), then retry." : "") } };
+          + (permissionDecision === "deny" ? ` Ask the user; to approve, they run: ${cliCommand()} allow "` + root + "\" (allows it for 10 minutes), then retry." : "") } };
     }
   }
   return null;

@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 // memro summary: what every agent did in a period, from GET /coordination/summary (#294).
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -33,7 +34,7 @@ export function summaryLines(data, since) {
     const machine = a.machine ? `  on ${a.machine}` : "";
     lines.push(`  ${a.session}  ${a.state || "unknown"}${a.task ? `  ${a.task}` : ""}${tests(a.tests)}${machine}`);
     // Only offer a copyable command for a single, shell-safe argument.
-    if (/^[a-zA-Z0-9][a-zA-Z0-9:_.-]*$/.test(a.session || "")) lines.push(`    npx memro-cli timeline ${a.session}`);
+    if (/^[a-zA-Z0-9][a-zA-Z0-9:_.-]*$/.test(a.session || "")) lines.push(`    ${cliCommand()} timeline ${a.session}`);
   }
 
   const spend = data?.spend || {};

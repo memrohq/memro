@@ -4,14 +4,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { memroHome } from "./home.js";
-import { onPath } from "./workspace.js";
+import { cliCommand } from "./workspace.js";
 
-// npx adds temporary executables to PATH. They disappear when the command ends.
+// With npx, run the latest release directly without changing the global install.
 export function updateHint(env = process.env, checkOnly = false) {
-  const searchPath = (env.PATH || "").split(path.delimiter)
-    .filter(dir => path.isAbsolute(dir) && path.basename(dir).toLowerCase() !== ".bin")
-    .join(path.delimiter);
-  if (onPath("memro", searchPath)) return checkOnly ? "memro update --check" : "memro update";
+  if (cliCommand(env) === "memro") return checkOnly ? "memro update --check" : "memro update";
   return checkOnly ? "npx memro-cli@latest update --check" : "npx memro-cli@latest doctor";
 }
 

@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes, randomInt } from "node:crypto";
@@ -170,14 +171,14 @@ function searchStatus(config, backend, running, compose, agent) {
   const choice = config.embeddings || "keywords";
   if (choice === "keywords") return "Using keyword search.";
   if (!["local", "ollama", "openai", "voyage"].includes(choice)) return "Unknown embedding configuration.";
-  if (!backend?.EMBEDDING_PROVIDER) return "Using keyword search. Run memro local up to retry " + choice + ".";
+  if (!backend?.EMBEDDING_PROVIDER) return `Using keyword search. Run ${cliCommand()} local up to retry ` + choice + ".";
   const external = choice === "openai" || choice === "voyage";
   const model = backend.EMBEDDING_MODEL || (external && config.image === DEFAULT_IMAGE
     ? (choice === "voyage" ? "voyage-3" : "text-embedding-3-small") : "");
   const info = external ? "Memory and query text goes to " + choice + ". API charges may apply."
     : choice === "local" ? "36.8 MB weights · on this computer." : "Local Ollama · on this computer.";
   const state = choice === "local" && !running.includes("embedder")
-    ? "Local embedder stopped. Keyword search available. Run memro local up to retry."
+    ? `Local embedder stopped. Keyword search available. Run ${cliCommand()} local up to retry.`
     : "Keyword fallback available.";
   if (typeof model !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(model)) return [info, state, "Index coverage unavailable."].join("\n");
   const width = { local: 384, ollama: 0, openai: 1536, voyage: 1024 }[choice];
@@ -233,7 +234,7 @@ async function manage(action, home, env, docker, optionsModel = {}) {
     const summary = "Local server running at " + api + ".";
     const creds = readCredentials(active, false);
     if (creds?.local_stack !== config.project || creds.api_url !== api) {
-      return summary + " Local credentials inactive. Run memro local up to finish setup.";
+      return summary + ` Local credentials inactive. Run ${cliCommand()} local up to finish setup.`;
     }
     let backend;
     try { backend = read(spec).services.backend.environment; }
@@ -299,5 +300,5 @@ async function manage(action, home, env, docker, optionsModel = {}) {
     fs.unlinkSync(parked);
   }
   const mode = selection.choice === "keywords" ? "keyword search" : selection.choice + " with keyword fallback";
-  return "Local Memro running at " + api + " (" + mode + "). Run memro board to see agents.";
+  return "Local Memro running at " + api + " (" + mode + `). Run ${cliCommand()} board to see agents.`;
 }

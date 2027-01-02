@@ -55,6 +55,14 @@ export function onPath(cmd, searchPath = process.env.PATH || "") {
     .some((dir) => exts.some((ext) => runnable(path.join(dir, cmd + ext))));
 }
 
+// npm exec and npx prepend temporary .bin directories. Recommend only a
+// command the user can still run after this process exits.
+export function cliCommand(env = process.env) {
+  const dirs = (env.PATH || "").split(path.delimiter)
+    .filter(dir => path.isAbsolute(dir) && path.basename(path.normalize(dir)).toLowerCase() !== ".bin");
+  return onPath("memro", dirs.join(path.delimiter)) ? "memro" : "npx memro-cli";
+}
+
 // `npx t3` installs T3 without putting it on PATH. Use its newest version.
 export const t3Installed = () => {
   const dir = path.join(memroHome(), ".t3", "runtime", "versions");

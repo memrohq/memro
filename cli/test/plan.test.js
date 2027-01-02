@@ -90,8 +90,8 @@ test("another agent's session, branch and paths can't add lines or commands to t
   const note = prompt.split("\n").slice(1).join("\n");
   assert.doesNotMatch(note, /\n/, "one line per overlap");
   assert.doesNotMatch(note, /\u001b/);
-  assert.doesNotMatch(note, /memro send/, "no command suggested for an odd session id");
-  assert.match(planPrompt({ paths: ["cli/src"], claims: [{ ...claims[0], session_id: "codex:ok" }], session: "codex:me", repo: "repo" }), /Coordinate with `memro send codex:ok/);
+  assert.doesNotMatch(note, /(?:memro|npx memro-cli) send/, "no command suggested for an odd session id");
+  assert.match(planPrompt({ paths: ["cli/src"], claims: [{ ...claims[0], session_id: "codex:ok" }], session: "codex:me", repo: "repo" }), /Coordinate with `(?:memro|npx memro-cli) send codex:ok/);
 });
 
 test("plan request is shown once per task and returns for a new task", () => {

@@ -328,7 +328,7 @@ test("task done and task link call the finish and update endpoints", async () =>
     { method: "POST", url: "/coordination/tasks/t2/finish", body: { state: "cancelled", note: "superseded" } },
     { method: "PUT", url: "/coordination/tasks/t3", body: { pr_url: PR } },
   ]);
-  await assert.rejects(taskCommand(["link", "t3", "not-a-pr"], opts), /Usage: memro task link/);
+  await assert.rejects(taskCommand(["link", "t3", "not-a-pr"], opts), /Usage: (?:memro|npx memro-cli) task link/);
   calls.length = 0;
   await taskCommand(["done", "tsk_abc"], { ...opts, project: "github.com/acme/shop" });
   assert.deepEqual(calls.map((c) => c.url), ["/coordination/tasks/tsk_abc/finish", "/coordination/working-memory/finish"]);
@@ -375,7 +375,7 @@ test("task done reports lost decision saves without losing or repeating the task
     assert.deepEqual(output, [task]);
     assert.equal(calls.length, 2);
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /memro task retry-decisions tsk_abc/);
+    assert.match(warnings[0], /(?:memro|npx memro-cli) task retry-decisions tsk_abc/);
     assert.doesNotMatch(warnings[0], /private/);
   }
 });

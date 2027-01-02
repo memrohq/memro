@@ -128,6 +128,6 @@ test("a broken installed MCP cannot report a successful recall or leak diagnosti
   fs.writeFileSync(path.join(root, "hooks", "memro-mcp.mjs"), 'throw Error("private diagnostic");');
   const result = run("codex");
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /could not verify.*memro doctor/);
+  assert.match(result.stderr, /could not verify.*(?:memro|npx memro-cli) doctor/);
   assert.doesNotMatch(result.stderr + result.stdout, /private diagnostic|Memory verified|Recalled/);
 });
