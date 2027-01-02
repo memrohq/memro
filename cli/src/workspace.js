@@ -41,7 +41,7 @@ export function orcaCli(has) {
 }
 
 /** An executable called `cmd` on PATH (checked on disk, nothing is run). */
-export function onPath(cmd) {
+export function onPath(cmd, searchPath = process.env.PATH || "") {
   const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
   // A folder or a plain file with the tool's name is not the tool.
   const runnable = (file) => {
@@ -51,7 +51,7 @@ export function onPath(cmd) {
       return true;
     } catch { return false; }
   };
-  return (process.env.PATH || "").split(path.delimiter).filter(Boolean)
+  return searchPath.split(path.delimiter).filter(Boolean)
     .some((dir) => exts.some((ext) => runnable(path.join(dir, cmd + ext))));
 }
 

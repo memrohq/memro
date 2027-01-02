@@ -38,6 +38,7 @@ import { createMessageWakeWorker } from "./message-wake.js";
 import { currentStatus, idleSession, readState, staleStatus, setConflicts as persistConflicts } from "./status.js";
 import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { lightSearch } from "./light-search.js";
+import { portOccupiedExit } from "./coordinator-discovery.js";
 import { acquireWriter, lightDatabase, openLightStore, sqliteAvailable, sqliteMessage } from "./light-store.js";
 import { createSearch, embeddingQuery, relativeDay, opposingRule } from "./local-search.js";
 
@@ -1351,7 +1352,7 @@ if (import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1] || ".")).h
     return serve({ cloud, fallback, port,
       restart: import.meta.url.endsWith("/memro-local.mjs") ? restartCoordinator : null, onHomeGone: () => process.exit(0) }).then((s) => {
       for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { s.close(); process.exit(0); });
-    }, () => process.exit(0));
+    }, err => process.exit(cloud && err.code === "EADDRINUSE" ? portOccupiedExit : 0));
   };
   if (settings.engine !== "blood") startNode();
   else if (settings.enabled) {
