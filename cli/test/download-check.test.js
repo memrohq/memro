@@ -28,6 +28,12 @@ async function nodeHooks(t) {
   const { serve } = await import("../src/local.js");
   server = await serve({ port:0, cloud:null });
   assert.ok(server.port > 0 && server.port !== 47817);
+  t.after(() => {
+    if (!t.passed) {
+      const { claims } = server.coordinator.routes["GET /coordination/active"]()[1];
+      t.diagnostic("Fixture holds " + JSON.stringify(claims.map(({ session_id, resource }) => [session_id, resource])));
+    }
+  });
   const cwd = path.join(home, "shop");
   isolateGit(home);
   execFileSync("git", ["init","-q",cwd]);
@@ -70,7 +76,7 @@ for (const [name,start] of engines) test(name + " hooks agree on one check of a 
   fs.writeFileSync(sql, "SELECT id, printf('invoice,%d', id) AS csv FROM invoices WHERE id = ?");
   assert.doesNotMatch((await check(first,consumer,false)).additionalContext || "", /shared contract/);
   assert.doesNotMatch((await check(first,"web/receiptDownload.mjs")).additionalContext || "", /shared contract/);
-  const tips = [await check(first,consumer), await check(second,producer)];
+  const tips = [await check(first,path.normalize(consumer)), await check(second,path.normalize(producer))];
   const owners = new Set();
   for (const tip of tips) {
     assert.notEqual(tip.permissionDecision,"deny");
@@ -97,6 +103,17 @@ for (const [name,start] of engines) test(name + " hooks agree on one check of a 
   }
   assert.equal(await verify(owner,1),false);
   assert.equal(await verify(owner,0),true);
+});
+
+test("live download advice accepts Windows and mixed separators on either side", () => {
+  const peer = { session_id:"claude-code:"+second, agent:"local", lease_id:"l", repo_id:"r", expires_at:"2030-01-01T00:00:00Z" };
+  const advice = (file, resource) => liveDownloadCheck([{ ...peer, resource }],owner,{ repo:"shop", repoID:"r", files:[file] },1);
+  const expected = advice(consumer,"shop/"+producer);
+  assert.match(expected,/shared contract check/);
+  assert.equal(advice("web\\invoiceDownload.mjs","shop/"+producer),expected);
+  assert.equal(advice(consumer,"shop\\db\\invoice_export.sql"),expected);
+  assert.equal(advice("db\\invoice_export.sql","shop/web\\invoiceDownload.mjs"),expected);
+  assert.equal(advice(consumer,"other\\db\\invoice_export.sql"),"");
 });
 
 test("live download advice excludes ambiguous, inactive and foreign evidence", () => {
