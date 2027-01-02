@@ -2559,15 +2559,14 @@ async function recall(opts) {
   }
   if (!results.length) return console.log("Nothing remembered about that yet.");
   const display = local ? (await import("./local-search.js")).searchableContent : text => text;
-  const links = opts.graph ? (await import("./coding-graph.js")).codingLinks : null;
+  const links = opts.graph ? (await import("./coding-graph.js")).currentCodingLinks : null;
   const annotated = local ? (await import("./memory-staleness.js")).markStale({results}, project).results : results;
   for (const m of annotated) {
     const date = String(m.event_date || m.created_at || "").slice(0, 10) || "undated";
     const id = m.id ?? m.memory_id;
     console.log(`${opts.ids && id ? id + "  " : ""}${date}  ${display(m.content)}`);
-    if (links && id && !m.is_superseded && !m.superseded_by && !m.inactive_reason &&
-        !["planned", "cancelled"].includes(m.fact_status)) {
-      for (const edge of links(m.content)) {
+    if (links && id) {
+      for (const edge of links(m, query)) {
         console.log(ui.c.dim("  ↳ " + edge.from + " → " + edge.relation + " → " + edge.to +
           " · memory " + terminalLabel(id) + " · line " + edge.line));
       }

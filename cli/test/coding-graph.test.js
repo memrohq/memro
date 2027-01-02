@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { codingLinks } from "../src/coding-graph.js";
+import { codingLinks, currentCodingLinks } from "../src/coding-graph.js";
 
 test("graph keeps the original direction, case and exact evidence line", () => {
   for (const [phrase, relation, reverse] of [
@@ -24,6 +24,18 @@ test("graph keeps the original direction, case and exact evidence line", () => {
       { from: reverse ? "Billing" : "Auth", to: reverse ? "Auth" : "Billing", relation, line: "3" },
     ]);
   }
+});
+
+test("an inactive source cannot contribute links even when returned by history", () => {
+  const now = Date.parse("2027-01-02T00:00:00Z");
+  const content = "Checkout depends on Cart";
+  for (const fields of [{ is_superseded: true }, { superseded_by: "new" }, { replaced_by: "new" },
+    { merged_into: "new" }, { fact_status: "planned" }, { fact_status: "cancelled" },
+    { inactive_reason: "expired" }, { valid_from: "2028-01-01" }, { valid_until: "2027-01-02" }]) {
+    assert.deepEqual(currentCodingLinks({ content, ...fields }, "Checkout", now), []);
+  }
+  assert.deepEqual(currentCodingLinks({ content }, "Checkout as of 2026-01-02", now), []);
+  assert.equal(currentCodingLinks({ content }, "Checkout", now).length, 1);
 });
 
 test("abstain on ambiguity, questions, code blocks and unsafe tokens", () => {

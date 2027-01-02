@@ -1,6 +1,18 @@
 // Copyright 2027 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { historicalQuery } from "./local-search.js";
+
+// Read the status before projecting a note down to the board's public fields.
+// A correction can hide the previous row without mutating its metadata.
+export function currentCodingLinks(note, query, now = Date.now()) {
+  if (historicalQuery(query) || note.is_superseded || note.superseded_by || note.replaced_by ||
+      note.merged_into || note.inactive_reason || ["planned", "cancelled"].includes(note.fact_status) ||
+      (note.valid_from && !(Date.parse(note.valid_from) <= now)) ||
+      (note.valid_until && !(Date.parse(note.valid_until) > now))) return [];
+  return codingLinks(note.content);
+}
+
 // A projection of an already authorized result. Never follow a name to
 // another memory or interpret recorded statements as current permissions.
 const rules = [

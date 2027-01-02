@@ -34,7 +34,7 @@ priv fn board_why(server: Endpoint) -> u8 needs { LocalClient, std.sys.Stdio } f
     0
 }
 
-priv fn recall_why(server: Endpoint, project: str, args: Vec<str>) -> u8 needs { LocalClient, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn recall_why(server: Endpoint, project: str, args: Vec<str>) -> u8 needs { LocalClient, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let graph = args[1] == "--graph"
     if (!graph && args[1] != "--why") || args.len() < 3 { return 2 }
     let first = 2u64
@@ -71,7 +71,9 @@ priv fn recall_why(server: Endpoint, project: str, args: Vec<str>) -> u8 needs {
         std.sys.Stdio.write_out("$content\n  ↳ $area · keyword · matched $matched · similarity $similarity · score $score\n")?
         if graph {
             let id = label(field(hit,"id"))
-            for edge in coding_links(field(hit,"content")) {
+            let now = (std.time.wall_ns()/1000000).to_u64()
+            let window = recall_window(query,now)
+            for edge in current_coding_links(hit,now,window.prior || window.dated) {
                 let src = edge.get("from") ?? return 1
                 let dst = edge.get("to") ?? return 1
                 let rel = edge.get("relation") ?? return 1

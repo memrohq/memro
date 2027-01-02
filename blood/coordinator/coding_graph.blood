@@ -27,6 +27,11 @@ priv fn graph_name(name: str) -> bool {
     true
 }
 
+priv fn current_coding_links(hit: Map<str,std.json.Value>, now: u64, historical: bool) -> Vec<Map<str,str>> {
+    if historical || !current_note(hit,now) || !field(hit,"merged_into").is_empty() { return [] }
+    coding_links(field(hit,"content"))
+}
+
 priv fn coding_links(content: str) -> Vec<Map<str,str>> {
     let links: Vec<Map<str,str>> = []
     if (std.text.find(content,"```") ?? content.len()) < content.len() || (std.text.find(content,"~~~") ?? content.len()) < content.len() { return links }

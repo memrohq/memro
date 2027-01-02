@@ -157,6 +157,14 @@ for (const [name,binary] of engines) test(name + " graph is opt-in and cites onl
   ]);
   assert.deepEqual(page.claims, []);
   assert.deepEqual(JSON.parse((await request(view,ticket,{query})).text).results, before.results);
+  // A prior-choice query can intentionally return a superseded source
+  // without a status field. Its links must not look current.
+  await put("shop", "Replaces " + id + ": Checkout uses NewGateway.");
+  const history = await request(view,ticket,{graph_query:"What did we use before for Checkout?"});
+  assert.equal(history.code, 200);
+  const previous = JSON.parse(history.text).results;
+  assert.equal(previous[0].id, id);
+  assert.deepEqual(previous[0].links, []);
 });
 
 for (const [name,binary] of engines) test(name + " board previews only context full MCP would send", async t => {

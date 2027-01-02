@@ -3,7 +3,7 @@
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { codingLinks } from "./coding-graph.js";
+import { currentCodingLinks } from "./coding-graph.js";
 
 function shell() {
   // The script and stylesheet are fixed at build time. No note, session,
@@ -79,11 +79,12 @@ export function dashboard({ token, machine, memory, boardClaims, now = Date.now 
     if (status !== 200) return send(status, "Search unavailable");
     if (scope.until <= now() || !tickets.has(authorization)) return send(401, "Expired link");
     const results = found.results.filter(m => !m.project_id || m.project_id === scope.project)
-      .map(({ id, content, project_id, saved_by, created_at, similarity, score, matched = [] }) =>
-        ({ id, content, project_id, saved_by, created_at, similarity, score, matched }));
-    if (input.graph_query !== undefined) {
-      for (const note of results) note.links = codingLinks(note.content);
-    }
+      .map(note => {
+        const { id, content, project_id, saved_by, created_at, similarity, score, matched = [] } = note;
+        const row = { id, content, project_id, saved_by, created_at, similarity, score, matched };
+        if (input.graph_query !== undefined) row.links = currentCodingLinks(note, query, now());
+        return row;
+      });
     return send(200, { machine_id: machine, claims: boardClaims(), results, search_mode: found.search_mode || "keyword" });
   };
 }
