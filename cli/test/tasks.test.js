@@ -108,7 +108,7 @@ test("task new --anyway sends allow_duplicate true", async () => {
 
 test("task list text shows every task's paths, assignee and machine", () => {
   assert.equal(taskListText({ tasks: [{ id: "task-1", title: "Board freshness", paths: ["cli/src/status.js"], assignee: "codex-win", machine: "Windows" }] }),
-    "Board freshness (task-1)\n  Paths: cli/src/status.js\n  Assignee: codex-win\n  Machine: Windows");
+    "1 task\nBoard freshness (task-1)\n  Paths: cli/src/status.js\n  Assignee: codex-win\n  Machine: Windows");
 });
 
 test("help lists task new and check", async () => {
@@ -488,4 +488,32 @@ test("task add rejects empty or outside paths before sending a ticket", async ()
       api: "https://memro.test", key: "fake", fetchImpl: () => assert.fail("unexpected request"),
     }), /--paths needs/);
   }
+});
+
+test("task list counts matching tasks by state, including finished work", () => {
+  const tasks = [{ state: "ready" }, { state: "completed" }, { state: "ready" }];
+  assert.match(taskListText({ items: tasks }), /^3 tasks · 2 ready · 1 completed\n/);
+  assert.equal(taskListText(tasks, true), "3 tasks · 2 ready · 1 completed");
+  assert.equal(taskListText([], true), "0 tasks");
+  assert.equal(taskListText({ tasks: [] }), "0 tasks");
+  assert.equal(taskListText({ error: "unexpected response" }), null);
+});
+
+test("task list --count keeps the filters and omits individual task details", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "memro-task-count-"));
+  const previous = process.env;
+  process.env = { ...previous, MEMRO_HOME: home, MEMRO_KEYCHAIN: "off", MEMRO_NO_UPDATE_CHECK: "1",
+    MEMRO_DISABLE_AUTO_UPDATE: "1", MEMRO_API_URL: "https://memro.test", MEMRO_API_KEY: "fake" };
+  t.after(async () => {
+    process.env = previous;
+    await fs.rm(home, { recursive: true, force: true });
+  });
+  const lines = [];
+  t.mock.method(console, "log", line => lines.push(line));
+  const request = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ tasks: [{ title: "Private task", state: "ready" }] }));
+  await main(["task", "list", "--repo", "shop", "--count", "--state", "ready"]);
+  assert.equal(request.mock.callCount(), 1);
+  assert.equal(String(request.mock.calls[0].arguments[0]), "https://memro.test/coordination/tasks?repo=shop&state=ready");
+  assert.deepEqual(lines, ["1 task · 1 ready"]);
 });
