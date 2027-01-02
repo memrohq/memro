@@ -10,6 +10,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { execFileSync } from "./child.js";
 import { installHookFiles, tempPath, writeFileSafely } from "./clients.js";
 import { acquireWriter, openLightStore, sqliteAvailable } from "./light-store.js";
+import { savedSearch } from "./light-search.js";
 import { DEFAULT_PORT, fastBinary, localFile, memoryFile, readLocal, startFast } from "./local.js";
 
 export function requireFast(platform = process.platform, arch = process.arch) {
@@ -111,13 +112,39 @@ export async function stopCoordinator(settings) {
   throw Error("Coordinator is still running. No change made.");
 }
 
-export async function switchEngine({ fast, enabled }) {
+// Automatic selection must never download a binary, take over a standalone
+// profile, or replace a selected embedding provider with keyword-only search.
+export function preferInstalledBlood(settings, warn) {
+  if (settings.standalone || savedSearch(memoryFile()).provider !== "keywords") return false;
+  if (!fs.existsSync(fastBinary())) return false;
+  try {
+    requireFast();
+  } catch {
+    warn("Installed Blood is unavailable or failed verification. Using Node.");
+    return false;
+  }
+  try {
+    // The first coordinator-only prerelease uses the same version string as
+    // newer builds but lacks context selection. Probe it without user data.
+    const output = execFileSync(fastBinary(), ["--context-plan"], {
+      input: '{"query":"","project":"","audience":"private","notes":[]}',
+      encoding: "utf8", timeout: 3000, env: { SystemRoot: process.env.SystemRoot },
+    });
+    if (output.trim() !== "[]") throw Error("Unexpected context response");
+    return true;
+  } catch {
+    warn("This Blood build lacks compatible context selection. Using Node.");
+    return false;
+  }
+}
+
+export async function switchEngine({ fast, enabled, automatic = false }) {
   const file = localFile();
   const dir = path.dirname(file);
   const settings = readLocal();
   if (fast) {
     if (!sqliteAvailable()) throw Error("Fast mode requires node:sqlite to verify the backup. Update Node first.");
-    await installBlood(fastBinary());
+    if (!automatic) await installBlood(fastBinary());
     requireFast();
     if (!installHookFiles(path.join(dir, "hooks"))) throw Error("Could not refresh the installed coordinator. Check the CLI version and retry.");
   }
@@ -144,7 +171,7 @@ export async function switchEngine({ fast, enabled }) {
     for (let n = 0; n < 200 && child.pid && child.exitCode === null && !child.signalCode; n++) {
       await wait(50);
       const cfg = readLocal();
-      if (cfg.pid === child.pid && (await proof(cfg))?.engine === "blood") return;
+      if (cfg.pid === child.pid && (await proof(cfg))?.engine === "blood") return true;
     }
     throw Error("Blood could not start. Check the SQLite store and writer lock. Node remains the default.");
   } catch (error) {
@@ -159,6 +186,7 @@ export async function switchEngine({ fast, enabled }) {
       delete next.engine;
       writeFileSafely(file, JSON.stringify(next));
     } finally { release(); }
+    if (automatic) return false;
     throw error;
   }
 }

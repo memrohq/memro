@@ -1,6 +1,31 @@
 # Experimental Blood coordinator
 
-Pre-alpha opt-in for [#654](https://github.com/memrohq/memro/issues/654). Node remains the default. Use a private test home. The CLI manages the coordinator and backup. Do not start it by hand against a live profile.
+Pre-alpha opt-in for [#654](https://github.com/memrohq/memro/issues/654). Offline keyword profiles prefer an installed, verified Blood build that supports context selection. Use a private test home. The CLI manages the coordinator and backup. Do not start it by hand against a live profile.
+
+## Install on Linux or Apple silicon
+
+The [coordinator prerelease](https://github.com/memrohq/memro/releases/tag/memro-blood-v0.1.0) supports glibc Linux on x86-64 and ARM64, and macOS on ARM64. The shell installer needs curl and either sha256sum or shasum. It reads no account credentials, installs only the reviewed executable and leaves running coordinators alone.
+
+```sh
+curl -fsSL --proto '=https' https://raw.githubusercontent.com/memrohq/memro/main/blood/release/install.sh -o install-memro-blood.sh
+sh install-memro-blood.sh
+```
+
+With an existing offline Node profile, wait until agents are idle and run `npx memro-cli@latest local on --fast`. That command also works without the shell installer. It can download the pinned build itself.
+
+For a **standalone coordinator without Node**, start a separate profile. The released binary accepts `--init` only when the profile has no existing `.memro` directory. Use the same profile for subsequent starts. This example runs in the foreground and chooses a free port.
+
+```sh
+(
+bin="${MEMRO_HOME:-$HOME}/.memro/bin/memro-blood"
+export MEMRO_HOME="$HOME/.local/share/memro-standalone" MEMRO_LOCAL_PORT=0
+mkdir -p "$MEMRO_HOME"
+if [ ! -e "$MEMRO_HOME/.memro" ]; then "$bin" --init || exit 1; fi
+"$bin" --offline
+)
+```
+
+Stop with Ctrl+C. The v0.1.0 binary provides the coordinator, `--mcp` and `--hook`. It lacks the context selector and board found in newer source builds. Automatic selection therefore keeps Node with v0.1.0. Use the explicit fast command only if you accept those limits. The Homebrew formula for Dock installs a separate product.
 
 ## Safe offline retries
 
@@ -58,7 +83,8 @@ After fetching the coordinator dependencies, run `node blood/standalone/offline-
 Connect offline first and keep agents idle while switching. On first use, `memro local on --fast` downloads the pinned GitHub release asset for this platform into the private profile's `bin` folder. It sends no account credentials. To provision an air-gapped machine, put the exact pinned asset there as `memro-blood` (Windows `memro-blood.exe`) and grant owner execute permission. A missing release, failed verification or incompatible platform leaves Node available. An existing mismatched executable must be moved aside before retrying. See [release verification](release/README.md).
 
 * `memro local on --fast` verifies the binary, stops the authenticated coordinator, takes the writer lock and creates a standalone SQLite backup including committed WAL data. It checks integrity and compares hashes of all note, vector and import rows. The original backup remains in `local-memory.before-blood.sqlite`. The CLI starts Blood and checks its token proof.
-* `memro local on` selects Node again. `memro local off` stops fast mode and disables local coordination. Both leave notes in the same database. No transfer is needed.
+* `memro local on` prefers a compatible, verified, installed Blood binary for offline keyword search. New offline connections make the same choice when no coordinator is running. Neither path downloads Blood. Missing or invalid builds, cloud accounts and semantic search keep Node.
+* `memro local on --node` selects Node again. `memro local off` stops fast mode and disables local coordination. Both leave notes in the same database. No transfer is needed.
 * If the executable goes missing, the installed launcher can fall back to Node under the same lock. An explicit unsupported opt-in fails before stopping Node. Stay on Node for semantic search or cloud coordination.
 
 ## Budgeted recall

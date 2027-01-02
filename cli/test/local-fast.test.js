@@ -11,7 +11,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { spawn, execFile, execFileSync } from "../src/child.js";
 import { acquireWriter, lightDatabase, openLightStore, sqliteAvailable } from "../src/light-store.js";
-import { ensureBackup, requireFast } from "../src/local-fast.js";
+import { ensureBackup, preferInstalledBlood, requireFast } from "../src/local-fast.js";
 import { fastBinary, localFile, memoryFile, readLocal } from "../src/local.js";
 import { stopCoordinator } from "../test-support/coordinator.js";
 
@@ -112,6 +112,18 @@ test("local on --fast and local off use one SQLite store and preserve vectors", 
   assert.equal(check.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
   assert.deepEqual(official, ["ok", ...check.prepare("SELECT seq,hex(record),exported FROM notes ORDER BY seq").all().map(row => Object.values(row).join("|")), "0000803F"]);
   check.close();
+  const forceNode = await invoke("on", "--node");
+  assert.equal(forceNode.status, 0, forceNode.stderr);
+  assert.equal(readLocal().engine, undefined);
+  fs.writeFileSync(path.join(dir, "light-search.json"), '{"provider":"local"}');
+  const semantic = await invoke("on");
+  assert.equal(semantic.status, 0, semantic.stderr);
+  assert.equal(readLocal().engine, undefined);
+  fs.unlinkSync(path.join(dir, "light-search.json"));
+  const auto = await invoke("on");
+  assert.equal(auto.status, 0, auto.stderr);
+  assert.match(auto.stdout, /Using installed Blood/);
+  assert.equal(readLocal().engine, "blood");
   const off = await invoke("off");
   assert.equal(off.status, 0, off.stderr);
   assert.equal(readLocal().engine, undefined);
@@ -149,3 +161,22 @@ if (process.env.MEMRO_BLOOD_TEST_BINARY) {
   await import("./memory-context.test.js");
   await import("./download-check.test.js");
 }
+
+test("automatic Blood selection skips missing builds, standalone stores and semantic search", t => {
+  const { dir } = profile(t);
+  const warnings = [];
+  const choose = (settings = {}) => preferInstalledBlood(settings, text => warnings.push(text));
+  assert.equal(choose(), false);
+  fs.mkdirSync(path.dirname(fastBinary()));
+  fs.writeFileSync(fastBinary(), "invalid binary");
+  assert.equal(choose({standalone:true}), false);
+  const config = path.join(dir, "light-search.json");
+  fs.writeFileSync(config, '{"provider":"local"}');
+  assert.equal(choose(), false);
+  fs.writeFileSync(config, 'invalid');
+  assert.equal(choose(), false);
+  assert.deepEqual(warnings, []);
+  fs.unlinkSync(config);
+  assert.equal(choose(), false);
+  assert.match(warnings[0], /Using Node/);
+});

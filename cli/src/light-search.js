@@ -15,7 +15,7 @@ const queryTimeout = 1000;
 const settings = root => path.join(root, "light-search.json");
 // Read only the saved choice. Setup should never open the notes database,
 // probe a provider or print an arbitrary model name from the settings file.
-function savedSearch(file) {
+export function savedSearch(file) {
   try {
     const config = JSON.parse(fs.readFileSync(settings(path.dirname(file)), "utf8"));
     if (config?.provider === "keywords") return { provider: "keywords" };
