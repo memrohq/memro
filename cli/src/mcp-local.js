@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import { discoverCoordinator, probeCoordinator } from "./coordinator-discovery.js";
 import { coordinatorFetch, checkReceipt } from "./coordinator-response.js";
 import { filteredRecall } from "./memory-context.js";
@@ -94,7 +95,7 @@ async function request(route, body, budget) {
     if (!Number.isInteger(stack.port) || stack.port < 1 || stack.port > 65535 ||
         stack.project !== creds.local_stack || creds.api_url !== "http://127.0.0.1:" + stack.port ||
         active?.local_stack !== stack.project || active?.api_url !== creds.api_url || !active?.api_key) {
-      throw Error("Local server credentials unavailable. Run memro local status.");
+      throw Error(`Local server credentials unavailable. Run ${cliCommand()} local status.`);
     }
     const headers = { Authorization: "Bearer " + active.api_key, "Content-Type": "application/json" };
     if (route === "/memory") {
@@ -108,7 +109,7 @@ async function request(route, body, budget) {
     if (!res.ok) throw Error("Local server returned " + res.status);
     return responseData(route, res);
   }
-  if (creds?.mode !== "local") throw Error("Start memro local up or run memro connect --offline first.");
+  if (creds?.mode !== "local") throw Error(`Start ${cliCommand()} local up or run ${cliCommand()} connect --offline first.`);
   const local = await discoverCoordinator(() =>
     fileURLToPath(new URL(installed ? "./memro-local.mjs" : "./local.js", import.meta.url)));
   if (body?.save_id && !local.saveIds) throw Error("Update and restart the offline coordinator to use save_id.");

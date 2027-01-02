@@ -14,6 +14,7 @@
 // makes. ~/.memro/local.json holds its port and token; `memro local on|off`
 // sets "enabled".
 
+import { cliCommand } from "./workspace.js";
 import { migrationRequest } from "./migrations.js";
 import { dashboard } from "./local-dashboard.js";
 import { runtimeFeed } from "./agent-events.js";
@@ -794,7 +795,7 @@ export async function serve(options = {}) {
   const unlock = cloud ? () => {} : acquireWriter(path.dirname(localFile()));
   try {
     if (readLocal().engine === "blood") {
-      if (cloud || !options.fallback) throw Error("Fast mode is enabled. Run memro local off first.");
+      if (cloud || !options.fallback) throw Error(`Fast mode is enabled. Run ${cliCommand()} local off first.`);
       // No competing coordinator can publish settings while we own the lock.
       writeLocal({ engine: undefined, pid: undefined });
     }

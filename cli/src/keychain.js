@@ -5,6 +5,7 @@
 // (#284): macOS Keychain through `security`, Linux Secret Service through
 // `secret-tool`. Windows, and machines without either, keep the 0600 file.
 // The key never goes on a command line, where other processes could read it.
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import { execFileSync } from "./child.js";
 
@@ -105,5 +106,5 @@ export function keyStorage(file, kc = keychain()) {
   const creds = readCredentials(file, false);
   if (!creds) return "none";
   if (creds.api_key_store === KEYCHAIN) return KEYCHAIN;
-  return creds.api_key ? (kc ? "file (run `npx memro-cli connect` to move it to the keychain)" : "file") : "none";
+  return creds.api_key ? (kc ? `file (run \`${cliCommand()} connect\` to move it to the keychain)` : "file") : "none";
 }

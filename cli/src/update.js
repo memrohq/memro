@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,8 +12,6 @@ import { memroHome } from "./home.js";
 import { readCredentials } from "./keychain.js";
 import { readLocal } from "./local.js";
 import { isNewer, readUpdateCache, saveUpdateCache, stableVersion, updateHint } from "./update-check.js";
-
-const usage = "Usage: memro update [--check] [--yes]";
 
 function runtimeLines() {
   const hook = fs.existsSync(HOOK_FILE()) ? readHookVersion() : "not installed";
@@ -57,7 +56,7 @@ function npmCommand() {
       if (fs.existsSync(bin)) return [bin];
     }
   }
-  throw Error("Could not find npm. Install Node.js with npm, then retry memro update.");
+  throw Error(`Could not find npm. Install Node.js with npm, then retry ${cliCommand()} update.`);
 }
 
 function runNpm(args) {
@@ -70,9 +69,9 @@ function runNpm(args) {
   } catch (err) {
     // npm diagnostics may contain registry credentials or private URLs.
     if (/\b(EACCES|EPERM)\b/.test(err.stderr) && args[0] === "install") {
-      throw Error("npm denied the global install. Check your npm prefix permissions, then retry memro update.");
+      throw Error(`npm denied the global install. Check your npm prefix permissions, then retry ${cliCommand()} update.`);
     }
-    throw Error(`npm ${args[0]} failed. Check npm and your registry connection, then retry memro update.`);
+    throw Error(`npm ${args[0]} failed. Check npm and your registry connection, then retry ${cliCommand()} update.`);
   }
 }
 
@@ -101,14 +100,15 @@ function refreshRuntime(dir, version) {
     });
   } catch { /* verify the stamp even if another installer won the lock */ }
   if (needsUpgrade()) {
-    throw Error("The global CLI is installed, but the hooks could not be upgraded. Check the hook installation and retry memro update.");
+    throw Error(`The global CLI is installed, but the hooks could not be upgraded. Check the hook installation and retry ${cliCommand()} update.`);
   }
 }
 
 export function updateCommand(argv, current, { npm = runNpm, out = console.log } = {}) {
+  const usage = `Usage: ${cliCommand()} update [--check] [--yes]`;
   const [command, ...flags] = argv;
   if (command !== "update") {
-    if (flags.length) throw Error("Usage: memro --version");
+    if (flags.length) throw Error(`Usage: ${cliCommand()} --version`);
     return out(versions(current, readUpdateCache().latest, true));
   }
   if (flags.includes("--help") || flags.includes("-h")) {
@@ -119,7 +119,7 @@ export function updateCommand(argv, current, { npm = runNpm, out = console.log }
   const check = flags.includes("--check");
   const creds = readCredentials(path.join(memroHome(), ".memro", "credentials.json"), false);
   if ((creds?.mode === "local" || creds?.local_stack) && !flags.includes("--yes") && !flags.includes("-y")) {
-    throw Error(`Offline mode. To allow npm access, run memro update${check ? " --check" : ""} --yes.`);
+    throw Error(`Offline mode. To allow npm access, run ${cliCommand()} update${check ? " --check" : ""} --yes.`);
   }
   const root = npm(["root"]);
   if (!path.isAbsolute(root) || /[\r\n]/.test(root)) throw Error("Cannot determine npm's global package directory.");
@@ -136,7 +136,8 @@ export function updateCommand(argv, current, { npm = runNpm, out = console.log }
     return;
   }
   if (isNewer(current, latest) || isNewer(installed, latest)) {
-    return out(`npm latest is ${latest}. Keeping the newer CLI. No changes made to the installation.`);
+    out(`npm latest is ${latest}. Keeping the newer CLI. No changes made to the installation.`);
+    return;
   }
   if (installed !== latest) {
     out(`Installing memro-cli ${latest} globally…`);
@@ -146,4 +147,30 @@ export function updateCommand(argv, current, { npm = runNpm, out = console.log }
   refreshRuntime(dir, latest);
   out([`Global CLI   ${latest} (${installed === latest ? "up to date" : installed ? "updated from " + installed : "installed"})`,
     ...runtimeLines()].join("\n"));
+  return dir;
+}
+
+// Finishing setup is not permission to install a package. Even --yes only
+// answers setup questions. Keep npm completely idle until a separate opt-in.
+export async function offerShortCommand(current, { interactive, choose, npm = runNpm, out = console.log }) {
+  if (cliCommand() === "memro") return;
+  const hint = "For the short command: npm install -g memro-cli";
+  const answer = interactive && await choose([
+    { label: "Keep using npx", value: "skip" },
+    { label: "Install memro globally", value: "install", hint: "Connects to npm and installs memro-cli for this Node.js installation." },
+  ], { title: "Install the short memro command from npm?" });
+  if (answer?.value !== "install") return out(hint);
+
+  try {
+    const dir = updateCommand(["update", "--yes"], current, { npm, out });
+    if (cliCommand() === "memro") return out("Ready. Try memro agents or memro board.");
+    if (dir) {
+      const prefix = path.dirname(path.dirname(dir));
+      const bin = process.platform === "win32" ? prefix : path.join(prefix, "bin");
+      out(`memro is not on PATH. Check that ${bin} is on PATH and reopen your terminal.`);
+    }
+  } catch (err) {
+    out(`Setup is complete. Could not enable the short command. ${err.message}`);
+  }
+  out("You can keep using npx memro-cli.");
 }

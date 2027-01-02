@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 // Discovery is metadata-only. Never pull a model, load weights, or send
 // a sample memory to decide whether a provider should be suggested.
 const origin = "http://127.0.0.1:11434";
@@ -73,9 +74,9 @@ export function formatChoices({ ollamaModel, suggestion, openaiKey, voyageKey })
 }
 
 export async function embeddings(args) {
-  if (args.length !== 1 || args[0] !== "list") throw new Error("Usage: memro embeddings list");
+  if (args.length !== 1 || args[0] !== "list") throw new Error(`Usage: ${cliCommand()} embeddings list`);
   const { localModels } = await import("./light-model.js");
-  console.log("Light models for memro embeddings use local --model <name>");
+  console.log(`Light models for ${cliCommand()} embeddings use local --model <name>`);
   for (const profile of localModels) {
     console.log("  " + profile.model.slice(7) + " · " + (profile.bytes / 1e6).toFixed(1) + " MB · " + profile.dims + " dimensions");
   }

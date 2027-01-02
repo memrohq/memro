@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -12,13 +13,13 @@ const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 export function bloodAsset(platform = process.platform, arch = process.arch) {
   const key = platform + "-" + arch;
   if (!["darwin-arm64", "linux-x64", "linux-arm64", "win32-x64"].includes(key)) {
-    throw Error("No tested Memro Blood build for " + platform + "/" + arch + ". Use memro local on for Node.");
+    throw Error("No tested Memro Blood build for " + platform + "/" + arch + `. Use ${cliCommand()} local on for Node.`);
   }
   const pins = JSON.parse(fs.readFileSync(new URL("./blood-release.json", import.meta.url), "utf8"));
   const name = "memro-blood-" + key + (platform === "win32" ? ".exe" : "");
   const hash = pins.sha256?.[name];
   if (!/^memro-blood-v\d+\.\d+\.\d+$/.test(pins.tag) || !/^[0-9a-f]{64}$/.test(hash)) {
-    throw Error("Missing Blood release pin. Use memro local on for Node.");
+    throw Error(`Missing Blood release pin. Use ${cliCommand()} local on for Node.`);
   }
   return { url: base + pins.tag + "/" + name, hash };
 }
@@ -31,7 +32,7 @@ export function verifiedBinary(file, asset = bloodAsset()) {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return false;
   if (!stat.isFile() || stat.size > LIMIT || digest(fs.readFileSync(file)) !== asset.hash) {
-    throw Error("Installed Blood binary failed SHA256 verification. Move it aside and retry, or use memro local on for Node.");
+    throw Error(`Installed Blood binary failed SHA256 verification. Move it aside and retry, or use ${cliCommand()} local on for Node.`);
   }
   return true;
 }
@@ -86,7 +87,7 @@ export async function installBlood(file, asset = bloodAsset(), request = fetch) 
     try { fs.linkSync(tmp, file); }
     catch (err) { if (err.code !== "EEXIST" || !verifiedBinary(file, asset)) throw err; }
   } catch (err) {
-    throw Error("Could not install experimental Blood. " + err.message + " Use memro local on for Node.", { cause: err });
+    throw Error("Could not install experimental Blood. " + err.message + ` Use ${cliCommand()} local on for Node.`, { cause: err });
   } finally {
     if (created) fs.rmSync(tmp, { force: true });
   }

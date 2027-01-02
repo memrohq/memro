@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,22 +11,22 @@ import { findClient, HOOK_FILE } from "./clients.js";
 import { pickOne } from "./picker.js";
 import * as ui from "./ui.js";
 
-const usage = "Run memro quickstart codex or memro quickstart claude.";
+const usage = (cmd = cliCommand()) => `Run ${cmd} quickstart codex or ${cmd} quickstart claude.`;
 
 export async function chooseTool(args) {
   if (args[0] === "--help" || args[0] === "-h") {
-    console.log(usage + "\nSet up local memory for one tool across projects and try a temporary memory. No account required.");
+    console.log(usage() + "\nSet up local memory for one tool across projects and try a temporary memory. No account required.");
     return;
   }
   const tools = [findClient("codex"), findClient("claude-code")];
   if (args.length) {
     const selected = findClient(args[0]);
-    if (args.length !== 1 || !tools.includes(selected)) throw Error(usage);
+    if (args.length !== 1 || !tools.includes(selected)) throw Error(usage());
     return selected;
   }
   const detected = tools.filter(tool => tool.detect({ scope: "user" }));
   if (detected.length === 1) return detected[0];
-  if (!process.stdin.isTTY || !process.stdout.isTTY) throw Error(usage);
+  if (!process.stdin.isTTY || !process.stdout.isTTY) throw Error(usage());
   const choice = await pickOne(tools.map(tool => ({ label: tool.name, tool })), {
     title: "Which tool should use local memory across projects?",
   });
@@ -53,7 +54,7 @@ export function demonstrateMemory(profile) {
     if (recalled !== content) throw Error("Unexpected recall");
     ui.report("Saved      " + content + "\nNew session\nAsked      " + query + "\nRecalled   " + recalled);
   } catch {
-    throw Error("The tool is configured, but Memro could not verify saving and recalling a sample. Run memro doctor.");
+    throw Error(`The tool is configured, but Memro could not verify saving and recalling a sample. Run ${cliCommand()} doctor.`);
   } finally {
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 10 });
   }

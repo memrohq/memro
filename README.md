@@ -27,8 +27,11 @@ Append `claude` or `codex` to choose the tool directly. The sample is removed af
 **Connect an account** on Node.js 18 or newer to share memory across machines and teammates.
 
 ```bash
-npx memro-cli connect
+npm install -g memro-cli
+memro connect
 ```
+
+Without a global install, use `npx memro-cli@latest connect`.
 
 **Work offline** with Node.js 22.13 or newer and built-in `node:sqlite`. Older versions prompt you to update before setup.
 
@@ -137,8 +140,15 @@ In the terminal, use **Tab** or **Shift+Tab** to change tabs and **↑/↓** to 
 ## Quickstart
 
 ```bash
-npx memro-cli connect    # pick your tools, sign in once
+npm install -g memro-cli
+memro connect
 ```
+
+Once connected, run `memro agents` to see who's working, `memro board` for the live view, or `memro task list` for your tickets.
+
+**Prefer to skip the global install?** Run `npx memro-cli@latest connect` and choose **Keep using npx**. Replace `memro` with `npx memro-cli` in later commands. Setup only installs the global command with your permission.
+
+The CLI works with Node alone. The optional standalone Blood binary is called `memro-blood`. The same `memro` commands work with either coordinator.
 
 Then tell an agent *"Remember that we deploy on Tuesdays"*, open a new session in any tool, and ask when you deploy.
 
@@ -146,10 +156,10 @@ Then tell an agent *"Remember that we deploy on Tuesdays"*, open a new session i
 <summary><b>100% local</b>: no account, nothing leaves your machine</summary>
 
 ```bash
-npx memro-cli connect --offline
+memro connect --offline
 ```
 
-Agents on this machine see each other, get warned before editing the same file, message each other, and share memory. In Codex, run `/hooks` once and approve Memro's hooks. Later, `npx memro-cli connect` moves everything into an account.
+Agents on this machine see each other, get warned before editing the same file, message each other, and share memory. In Codex, run `/hooks` once and approve Memro's hooks. Later, `memro connect` moves everything into an account.
 </details>
 
 <details>
@@ -173,14 +183,14 @@ They work in a plain terminal, herdr, T3 Code or Orca. Claude Code also has a pl
 
 | Command | What it does |
 |---|---|
-| `npx memro-cli connect` | Add Memro to your tools |
-| `npx memro-cli remember "…"` / `recall …` | Save or find a fact |
-| `npx memro-cli rules` | List the rules every agent is shown |
-| `npx memro-cli agents` | List every agent, its status and the files it holds |
-| `npx memro-cli board` | Live terminal view of agents, files, conflicts, inbox and tasks |
-| `npx memro-cli send <agent> "…"` | Message an agent (`--urgent` stops its next step) |
-| `npx memro-cli land` | Merge your branches one at a time, running your tests if a test command is set |
-| `npx memro-cli doctor` | Check that every tool is set up and reporting |
+| `memro connect` | Add Memro to your tools |
+| `memro remember "…"` / `recall …` | Save or find a fact |
+| `memro rules` | List the rules every agent is shown |
+| `memro agents` | List every agent, its status and the files it holds |
+| `memro board` | Live terminal view of agents, files, conflicts, inbox and tasks |
+| `memro send <agent> "…"` | Message an agent (`--urgent` stops its next step) |
+| `memro land` | Merge your branches one at a time, running your tests if a test command is set |
+| `memro doctor` | Check that every tool is set up and reporting |
 
 All commands: [cli/README.md](cli/README.md).
 
@@ -205,7 +215,7 @@ More in [sdk/](sdk) and [examples/](examples).
 <details>
 <summary><b>Do I need an account?</b></summary>
 
-No. `npx memro-cli connect --offline` keeps everything on your machine. An account adds the board and memory across machines, teammates and the apps, and search by meaning.
+No. `memro connect --offline` keeps everything on your machine. An account adds the board and memory across machines, teammates and the apps, and search by meaning.
 </details>
 
 <details>

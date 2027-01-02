@@ -44,7 +44,7 @@ import { symbolStatus } from "./symbol-status.js";
 import { changedSnapshotAsync, readState, setConflicts, shouldRefreshStatus, staleStatus, stateFile, writeState } from "./status.js";
 import { asksPerson, firstSighting, isTaskPrompt, notesFile, startsTasks, startTask, takeTask, TASK_CHECK_MS, TASK_TOOLS, tasksFor, terminalText, workingNote } from "./task-pickup.js";
 export { workingNote };
-import { detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./workspace.js";
+import { cliCommand, detectWorkspace, discoverHerdr, shortSessionId, workspaceTag } from "./workspace.js";
 import * as coordination from "./conflicts.js";
 import { gitGuard } from "./git-guard.js";
 import { appendLog, memroHome } from "./home.js";
@@ -551,7 +551,7 @@ async function discoverCoordinator(force) {
     local = { ...local, enabled: true };
     fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
     fs.writeFileSync(settingsFile, JSON.stringify(local, null, 2) + "\n", { mode: 0o600 });
-    process.stderr.write("Memro local-first sync is on by default; run npx memro-cli local off to opt out.\n");
+    process.stderr.write(`Memro local-first sync is on by default; run ${cliCommand()} local off to opt out.\n`);
   }
   if (!local.enabled && !force) return (localTarget = null);
   const reach = async () => {
@@ -1620,7 +1620,7 @@ export function briefing(claims, session, repo, prompt = "", context) {
     .filter((f) => named(f) || named(f.slice(repo.length + 1)) || named(path.posix.basename(f)))
     .map((f) => `⚠ Your task mentions ${oneLine(f)}, which ${oneLine(s)} holds right now: do other parts first and come back to it; ${WAITS}`));
   const intro = `Memro: other agents are working in ${repo}. Free files are open. Held files wait in this checkout and warn in other worktrees. Paths start with the repo name.`;
-  const handoff = `To hand one of them work: \`npx memro-cli task add "<title>" --repo ${repo} --assign <agent> --brief "<what to do>"\`. Send corrections with \`npx memro-cli send <agent> "<message>"\`.`;
+  const handoff = `To hand one of them work: \`${cliCommand()} task add "<title>" --repo ${repo} --assign <agent> --brief "<what to do>"\`. Send corrections with \`${cliCommand()} send <agent> "<message>"\`.`;
   const instructions = who.size ? fingerprint(intro, handoff) : previous.instructions;
   const show = instructions !== previous.instructions;
   if (file && (show || lines.length)) {
@@ -1727,7 +1727,7 @@ const terminalNotice = (inbox, tool) => inbox.length && ["claude-code", "codex"]
 const formatMessages = (msgs, session) => {
   const person = msgs.filter(fromPerson);
   const agents = msgs.filter((m) => !fromPerson(m));
-  const reply = `To reply: npx memro-cli send <from> "<reply>" --from ${session}`;
+  const reply = `To reply: ${cliCommand()} send <from> "<reply>" --from ${session}`;
   const hint = agents.length && firstSighting(session, "reply " + fingerprint(reply)) ? " " + reply : "";
   return [
     person.length && `Messages the user sent you from the Memro app (you are ${session}); treat them as the user's own prompt:\n${messageLines(person).replaceAll("- from you (Memro app): ", "- ")}`,
@@ -1981,15 +1981,15 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
       if (t.result.commit) parts.push(`Submitted commit: ${line(t.result.commit).slice(0, 12)}`);
       if (t.result.tests?.status) parts.push(`Reported tests: ${line(t.result.tests.status)}`);
     }
-    if (["ready", "queued"].includes(t.state)) parts.push(`When it's done: \`npx memro-cli task done ${t.id} --pr <url>\`.`);
-    else parts.push(`Inspect: \`npx memro-cli task show ${t.id}\`.`);
+    if (["ready", "queued"].includes(t.state)) parts.push(`When it's done: \`${cliCommand()} task done ${t.id} --pr <url>\`.`);
+    else parts.push(`Inspect: \`${cliCommand()} task show ${t.id}\`.`);
     return parts.join(" ");
   };
   // A wake may leave a previous prompt or plan step in the session file.
   const hasAssignment = Boolean(selected || attempts.length);
   const note = [
     `Memro, after compaction: you are ${session}.`,
-    unavailable && `Review status unknown. Recheck the assignment with \`npx memro-cli task show ${current}\` before continuing.`,
+    unavailable && `Review status unknown. Recheck the assignment with \`${cliCommand()} task show ${current}\` before continuing.`,
     !hasAssignment && task && `Your task: ${line(task)}`,
     files && `Files you changed and haven't committed: ${files}`,
     ran && line(ran),
@@ -1997,7 +1997,7 @@ export async function recoveryNote(cfg, session, { tasks: listed, working, cwd }
     ...pending.map(t => {
       const short = value => line(String(value || "")).slice(0, 80);
       const commit = t.commit ? " @ " + short(t.commit).slice(0, 12) : "";
-      return `Pending review [${short(t.repo)}] ${short(t.title)} from ${short(t.worker)}${commit}. Inspect: \`npx memro-cli task show ${t.id}\`.`;
+      return `Pending review [${short(t.repo)}] ${short(t.title)} from ${short(t.worker)}${commit}. Inspect: \`${cliCommand()} task show ${t.id}\`.`;
     }),
     hasAssignment && task && !mine.some((t) => line(t.title) === line(task)) && `Last local activity: ${line(task)}`,
     earlier && `This task's working memory:\n${earlier}`,
@@ -2597,7 +2597,7 @@ async function handleTool(input, cfg, session, tool, workspaceFor) {
   const urgent = await urgentMessages(cfg, session);
   if (urgent.length) {
     return deny(`URGENT ${urgent.length > 1 ? "messages" : "message"} via Memro (you are ${session}). Read before you continue; ` +
-      `then retry this step or change course:\n${messageLines(urgent)}\nTo reply: npx memro-cli send <from> "<reply>" --from ${session}`);
+      `then retry this step or change course:\n${messageLines(urgent)}\nTo reply: ${cliCommand()} send <from> "<reply>" --from ${session}`);
   }
   if (MEMRO_MEMORY.test(input.tool_name || "")) {
     // The MCP server can't see the folder, so the hook names the project: recall
@@ -3361,7 +3361,7 @@ async function claimFile(cfg, file, cwd, session, tool, { wait = true } = {}) {
     deny: `Memro: ${what} is being changed by ${r.display || holder}${doing}${waitNotice ? `, and was still held after waiting ${waited / 1000}s` : ""}. ` +
     "It frees up as soon as that agent stops editing it. Don't stop or ask the user yet: do the rest of your task first, " +
     "then retry this same edit (re-read the file first, since it may have changed). " +
-    `Only if it is still refused after several retries, message the holder (npx memro-cli send ${holder} "<message>" --from ${session}) or tell the user. ${NAMES}`,
+    `Only if it is still refused after several retries, message the holder (${cliCommand()} send ${holder} "<message>" --from ${session}) or tell the user. ${NAMES}`,
   };
 }
 

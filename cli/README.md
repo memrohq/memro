@@ -7,8 +7,17 @@ Rules your AI coding agents follow, and [Memro](https://memro.co) memory, with o
 ## Save your first project decision
 
 ```sh
-npx memro-cli@latest connect
+npm install -g memro-cli
+memro connect
 ```
+
+For setup without a global installation, run `npx memro-cli@latest connect`
+and choose **Keep using npx**. You can run `npx memro-cli board` or
+`npx memro-cli task list` that way. The global install is a separate choice,
+even when setup runs with `--yes`.
+
+Node alone is enough. The optional standalone Blood binary is called
+`memro-blood`. The `memro` command works with either coordinator.
 
 Choose where to store memories and which tools to connect. Restart your
 configured tool. In Codex, approve Memro once in `/hooks` to enable

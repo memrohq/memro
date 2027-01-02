@@ -333,7 +333,7 @@ test("when git itself can't write (a sandbox), land says why and how to fix it, 
     assert.equal(r.code, 1);
     assert.doesNotMatch(r.out, /Conflicts rebasing/);
     assert.match(r.out, /Couldn't rebase a onto main: .*permission/i);
-    assert.match(r.out, /sandbox can't write the repo's git folder .* run `memro land` yourself/);
+    assert.match(r.out, /sandbox can't write the repo's git folder .* run `(?:memro|npx memro-cli) land` yourself/);
     assert.ok(r.calls.some((c) => c.route === "/coordination/release"), "the landing lease is freed");
   } finally {
     execFileSync("chmod", ["-R", "u+w", objects]);

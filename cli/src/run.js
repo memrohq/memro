@@ -5,6 +5,7 @@
 // runtime in Go (memrod/, ADR 0039): it starts the agent in a worktree and
 // routes its permission prompts to the Memro apps. This file only finds or
 // downloads the memrod binary for this machine and runs it.
+import { cliCommand } from "./workspace.js";
 import { spawn } from "./child.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -46,7 +47,7 @@ export async function findMemrod({ env = process.env, fetchImpl = fetch, log = (
   if (env.MEMROD_BIN) return env.MEMROD_BIN;
   if (onPath("memrod")) return "memrod";
   const asset = assetName();
-  if (!asset) throw new Error(`memro run isn't available on ${process.platform}/${process.arch} yet. ${INSTALL}`);
+  if (!asset) throw new Error(`${cliCommand()} run isn't available on ${process.platform}/${process.arch} yet. ${INSTALL}`);
   let tag;
   try {
     const res = await fetchImpl(`https://api.github.com/repos/${REPO}/releases/latest`, { signal: AbortSignal.timeout(5000) });

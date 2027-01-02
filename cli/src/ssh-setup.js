@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import { spawnSync } from "./child.js";
 
 const CLIENTS = new Map([
@@ -55,7 +56,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
     if(response.status>=500||response.status===429){interval=Math.min(interval*2,30000);await sleep(interval);continue;}
     throw new Error(data.message||data.error||"Device sign-in failed ("+response.status+")");
   }
-  if(!result)throw new Error("Device sign-in timed out. Run memro connect --ssh again.");
+  if(!result)throw new Error("Device sign-in timed out. Retry SSH setup from your computer.");
   const dir=path.join(os.homedir(),".memro");fs.mkdirSync(dir,{recursive:true,mode:0o700});
   const file=path.join(dir,"credentials.json");fs.writeFileSync(file,JSON.stringify({api_url:p.api,mcp_url:result.mcp_url,agent_id:result.agent_id,api_key:result.api_key},null,2)+"\\n",{mode:0o600});
   if(process.platform!=="win32"){fs.chmodSync(dir,0o700);fs.chmodSync(file,0o600);}
@@ -73,7 +74,7 @@ export async function connectSSH(opts, { api, token, requestFn, spawnSyncFn = sp
     out(`Would check Node.js on ${target}, start and approve a short-lived device connection from this machine, then run npx memro-cli connect --yes${client ? ` --client ${client}` : ""}${tools} on the remote host.`);
     return;
   }
-  if (!token) throw new Error("Connect over SSH needs your signed-in person session. Run `npx memro-cli login` on this machine first.");
+  if (!token) throw new Error(`Connect over SSH needs your signed-in person session. Run \`${cliCommand()} login\` on this machine first.`);
   const safeAPI = remoteAPI(api);
   const started = await requestFn(api, "/auth/device/code", { method: "POST", json: { client_name: `Memro on ${target}` } });
   if (!started.ok || !started.data?.device_code || !started.data?.user_code) {

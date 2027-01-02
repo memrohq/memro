@@ -7,6 +7,7 @@
 // hold). `memro login` signs in with an emailed code; the desktop app's saved
 // session for the same server is reused, so nobody signs in twice.
 
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline/promises";
@@ -63,17 +64,17 @@ export async function askLine(question) {
 export async function answer(verdict, opts, { api, fetchImpl = fetch, out = console.log, env = process.env } = {}) {
   const [to, ...words] = opts.args;
   const extra = words.join(" ").trim();
-  if (!to) throw new Error(verdict === "yes" ? "Usage: npx memro-cli approve <agent>" : "Usage: npx memro-cli deny <agent> [reason]");
-  if (verdict === "yes" && extra) throw new Error("approve takes no text: to allow with changes, deny with your instruction (npx memro-cli deny <agent> \"<what to do instead>\").");
+  if (!to) throw new Error(verdict === "yes" ? `Usage: ${cliCommand()} approve <agent>` : `Usage: ${cliCommand()} deny <agent> [reason]`);
+  if (verdict === "yes" && extra) throw new Error(`approve takes no text: to allow with changes, deny with your instruction (${cliCommand()} deny <agent> "<what to do instead>").`);
   const token = personToken(api, env);
-  if (!token) throw new Error("Answering an agent needs you signed in as yourself: run `npx memro-cli login` first.");
+  if (!token) throw new Error(`Answering an agent needs you signed in as yourself: run \`${cliCommand()} login\` first.`);
   const intent = verdict === "yes" ? "yes" : extra ? `No: ${extra}` : "no";
   const res = await fetchImpl(`${api}/coordination/intent`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Session-Id": "cli-person" },
     body: JSON.stringify({ resource: `inbox/${to}`, intent, session_id: "user", ttl_seconds: 7200 }),
   });
-  if (res.status === 401) throw new Error("Your sign-in expired: run `npx memro-cli login` again.");
+  if (res.status === 401) throw new Error(`Your sign-in expired: run \`${cliCommand()} login\` again.`);
   if (!res.ok) throw new Error(`Couldn't answer ${to}: Memro API returned ${res.status}`);
   out(verdict === "yes" ? `Approved: ${to} continues.` : `Denied: ${to} won't do it${extra ? `, and gets “${extra}”` : ""}.`);
 }

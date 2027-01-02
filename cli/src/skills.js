@@ -11,6 +11,7 @@
 // - a teammate's skill is installed only with --team, and sharing one takes a
 //   signed-in person at a terminal (the server refuses an agent's key).
 
+import { cliCommand } from "./workspace.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -150,11 +151,11 @@ function findLocal(what, tools) {
   return hits[0];
 }
 
-const USAGE = `Usage: npx memro-cli skills                 your skills, and your team's
-       npx memro-cli skills sync [--team]   install them in Claude Code, Codex and Hermes
-       npx memro-cli skills add <name|folder> [--topic <name>]
-       npx memro-cli skills share <name> --reason "<why>" [--team <name>] [--project <id>]
-       npx memro-cli skills remove <name>`;
+const usage = (cmd = cliCommand()) => `Usage: ${cmd} skills                 your skills, and your team's
+       ${cmd} skills sync [--team]   install them in Claude Code, Codex and Hermes
+       ${cmd} skills add <name|folder> [--topic <name>]
+       ${cmd} skills share <name> --reason "<why>" [--team <name>] [--project <id>]
+       ${cmd} skills remove <name>`;
 
 /** `memro-cli skills …`. `request(route, {method, json, key})` returns {ok, status, data}. */
 export async function skillsCommand(args, { request, key, person, project = "", ask, out = console.log, tools = skillTools() }) {
@@ -181,7 +182,7 @@ export async function skillsCommand(args, { request, key, person, project = "", 
 
   if (verb === "list") {
     const rows = await list();
-    if (!rows.length) return out("No skills yet. Save one with `npx memro-cli skills add <name|folder> [--topic <name>]`; Hermes saves the ones it writes.");
+    if (!rows.length) return out(`No skills yet. Save one with \`${cliCommand()} skills add <name|folder> [--topic <name>]\`; Hermes saves the ones it writes.`);
     for (const s of pickSkills(rows, { team: true })) {
       const shared = !s.mine ? "  (from your team)" : rows.some((r) => r.mine && r.team_id && r.name === s.name) ? "  (shared with your team)" : "";
       out(`${s.name}${shared}\n    ${oneLine(s.description)}`);
@@ -189,7 +190,7 @@ export async function skillsCommand(args, { request, key, person, project = "", 
     return;
   }
   if (verb === "sync") {
-    if (rest.length > 1 || (rest.length && rest[0] !== "--team")) throw new Error(USAGE);
+    if (rest.length > 1 || (rest.length && rest[0] !== "--team")) throw new Error(usage());
     const rows = await list();
     const team = rest.includes("--team");
     if (!tools.length) return out("Found no Claude Code, Codex or Hermes on this computer.");
@@ -205,17 +206,17 @@ export async function skillsCommand(args, { request, key, person, project = "", 
     }
     out(changes ? "Start a new session in the tool to use them." : "Everything is up to date.");
     const waiting = pickSkills(rows, { team: true }).filter((s) => !s.mine);
-    if (!team && waiting.length) out(`From your team: ${waiting.map((s) => s.name).join(", ")}. Install them with \`npx memro-cli skills sync --team\`.`);
+    if (!team && waiting.length) out(`From your team: ${waiting.map((s) => s.name).join(", ")}. Install them with \`${cliCommand()} skills sync --team\`.`);
     return;
   }
   if (verb === "add") {
     const topics = [];
     while (rest.includes("--topic")) {
       const topic = flag("topic");
-      if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(topic) || topics.length === 10) throw new Error(USAGE);
+      if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(topic) || topics.length === 10) throw new Error(usage());
       topics.push(topic);
     }
-    if (rest.length !== 1) throw new Error(USAGE);
+    if (rest.length !== 1) throw new Error(usage());
     const { file, from } = findLocal(rest[0], tools);
     const text = fs.readFileSync(file, "utf8");
     const { name: named, description } = parseSkill(text);
@@ -224,13 +225,13 @@ export async function skillsCommand(args, { request, key, person, project = "", 
     if (!description) throw new Error("The skill needs a description in its frontmatter: it tells an agent when to use it.");
     await call(`/skills/${name}`, { method: "PUT", json: { description, file: text, from, topics } });
     const others = fs.readdirSync(path.dirname(file)).filter((f) => f !== "SKILL.md" && f !== MARKER);
-    return out(`Saved ${name}.${others.length ? ` Only its text: ${others.slice(0, 5).join(", ")} stayed here.` : ""} Install it elsewhere with \`npx memro-cli skills sync\`.`);
+    return out(`Saved ${name}.${others.length ? ` Only its text: ${others.slice(0, 5).join(", ")} stayed here.` : ""} Install it elsewhere with \`${cliCommand()} skills sync\`.`);
   }
   if (verb === "share") {
     const [reason, teamName, projectID] = [flag("reason"), flag("team"), flag("project") || project];
     const [name] = rest;
-    if (!validName(name) || !reason || rest.length > 1) throw new Error(USAGE);
-    if (!person) throw new Error("Sharing with a team needs you signed in as yourself: run `npx memro-cli login` first.");
+    if (!validName(name) || !reason || rest.length > 1) throw new Error(usage());
+    if (!person) throw new Error(`Sharing with a team needs you signed in as yourself: run \`${cliCommand()} login\` first.`);
     if (!projectID) throw new Error("Run this inside the project it is for, or give --project <id>.");
     if (!ask) throw new Error("Sharing a skill with a team is a person's decision: run this in a terminal.");
     const skill = (await list()).find((s) => s.mine && !s.team_id && s.name === name);
@@ -259,5 +260,5 @@ export async function skillsCommand(args, { request, key, person, project = "", 
     }
     return out(`Removed ${rest[0]} from Memro and from this computer's tools, except where it is your own file.`);
   }
-  throw new Error(USAGE);
+  throw new Error(usage());
 }

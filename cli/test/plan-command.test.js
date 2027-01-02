@@ -64,7 +64,7 @@ test("manual plans from a workspace ignore the caller's hook and history but kee
   exclusive = true;
   const ordered = await plan();
   assert.match(ordered, /codex:peer holds src\/cart\.js and should go first/);
-  assert.match(ordered, /overlap with codex:editor.*tax\.js.*coordinate via memro send/i);
+  assert.match(ordered, /overlap with codex:editor.*tax\.js.*coordinate via (?:memro|npx memro-cli) send/i);
   assert.doesNotMatch(ordered, /Work on another part first/);
 });
 

@@ -58,7 +58,7 @@ test("ambient cloud keys are never printed or silently selected", async () => {
 test("CLI accepts embeddings list and rejects unknown actions before probing", async () => {
   const { main, parseArgs } = await import("../src/cli.js");
   assert.deepEqual(parseArgs(["embeddings", "list"]).args, ["list"]);
-  await assert.rejects(main(["embeddings", "oops"]), /Usage: memro embeddings list/);
+  await assert.rejects(main(["embeddings", "oops"]), /Usage: (?:memro|npx memro-cli) embeddings list/);
 });
 
 test("Light accepts a named model only and rejects unknown downloads", async () => {

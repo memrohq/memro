@@ -1,6 +1,7 @@
 // Copyright 2027 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import { createHmac, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -56,7 +57,7 @@ export async function probeCoordinator({ port, token }, { verify = true, signal,
     // token, but allow a replacement to register on an explicit new port.
     const override = process.env.MEMRO_LOCAL_PORT;
     if (override === "0" || (validPort(Number(override)) && Number(override) !== port)) return null;
-    throw new CoordinatorError("unverified", "Could not verify the local coordinator. Check the saved port with memro local status.");
+    throw new CoordinatorError("unverified", `Could not verify the local coordinator. Check the saved port with ${cliCommand()} local status.`);
   }
   return { url, port, token, memoryMaxChars: health.memory_max_chars, localEmbeddings: health.local_embeddings,
     saveIds: health.save_ids === true, distinct: health.distinct_search, blood: health.engine === "blood", vectors: health.query_vectors === true };
@@ -85,7 +86,7 @@ function unavailable(local, localOnly, portOccupied = false) {
   if (validPort(local.port) && (localOnly ? running(local.pid) && writerBusy() : portOccupied)) {
     return new CoordinatorError("unreachable", "Local coordinator is running but unreachable from here. Check that the sandbox or firewall allows 127.0.0.1:" + local.port + ".");
   }
-  return new CoordinatorError("not_running", "Local coordinator is not running. Run `memro doctor` in a shell that can start Node, then launch your agents from that shell.");
+  return new CoordinatorError("not_running", `Local coordinator is not running. Run \`${cliCommand()} doctor\` in a shell that can start Node, then launch your agents from that shell.`);
 }
 
 export async function discoverCoordinator(script, { verify = true, localOnly = true, signal, env } = {}) {

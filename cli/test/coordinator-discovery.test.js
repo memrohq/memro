@@ -78,7 +78,7 @@ for (const mode of ["missing", "dead", "reused", "refused", "denied", "timeout"]
     const { result } = JSON.parse(response.stdout);
     assert.equal(result.isError, true);
     const message = result.content[0].text;
-    assert.match(message, stopped ? /not running.*memro doctor/i : /running.*unreachable.*127\.0\.0\.1:49001/i);
+    assert.match(message, stopped ? /not running.*(?:memro|npx memro-cli) doctor/i : /running.*unreachable.*127\.0\.0\.1:49001/i);
     for (const args of [["agents"], ["agent", "list"], ["doctor"]]) {
       const r = run([bin, ...args]);
       const text = r.stdout + r.stderr;

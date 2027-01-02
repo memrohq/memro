@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import path from "node:path";
 import { createEmbedder, modelDir, profileFor } from "./light-model.js";
@@ -18,7 +19,7 @@ export async function rebuildLight(file, progress = () => {}) {
   try {
     saved = fs.readFileSync(settings, "utf8");
     config = JSON.parse(saved);
-  } catch { throw Error("Cannot read Light search settings. Run memro connect first."); }
+  } catch { throw Error(`Cannot read Light search settings. Run ${cliCommand()} connect first.`); }
   if (!["local", "ollama"].includes(config?.provider)) {
     throw Error("Rebuild requires an installed on-device model or local Ollama. No notes were sent.");
   }
@@ -36,7 +37,7 @@ export async function rebuildLight(file, progress = () => {}) {
     if (!total) return { count: 0 };
     const embed = await createEmbedder(config, modelDir(root, config.provider === "local" ? model : undefined))
       .catch(error => {
-        if (error.code === "ENOENT") throw Error("Local model files are missing. Run memro connect to restore them.");
+        if (error.code === "ENOENT") throw Error(`Local model files are missing. Run ${cliCommand()} connect to restore them.`);
         throw error;
       });
     // Connection-local staging is dropped on failure, cancellation or crash.

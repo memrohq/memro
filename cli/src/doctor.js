@@ -6,6 +6,7 @@
 // and lists its tools. It reads config files and talks to the Memro MCP server
 // itself; it can't see what a running tool actually loaded.
 
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
@@ -200,7 +201,7 @@ function reportingHealth(client, scopes, cwd, mcpScope) {
   const broken = hooks.find((h) => h.problem);
   if (!good) {
     const scopeFlag = mcpScope === "project" ? " --project" : "";
-    return { hookProblem: `${broken?.problem ?? "missing agent reporting hooks"} · npx memro-cli connect${scopeFlag} --client ${id}` };
+    return { hookProblem: `${broken?.problem ?? "missing agent reporting hooks"} · ${cliCommand()} connect${scopeFlag} --client ${id}` };
   }
   if (config && codexHooksNeedReview(config, good.scope, cwd)) {
     return { hooksRegistered: true, hookProblem: "Codex has no saved approval for some Memro hooks · review them with /hooks" };
@@ -271,7 +272,7 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
       if (path.relative(entry, active.server.entry) === "") {
         try {
           if (!fs.statSync(entry, { throwIfNoEntry: false })?.isFile()) {
-            row.problem = "Local memory launcher missing. Run npx memro-cli connect --offline" +
+            row.problem = `Local memory launcher missing. Run ${cliCommand()} connect --offline` +
               (fromRepo ? " --project" : "") + " --client " + c.id;
           }
         } catch { row.problem = "Cannot inspect the local memory launcher. Check file permissions."; }
@@ -309,7 +310,7 @@ export async function diagnose(clients, { cwd, inProject, env = process.env, che
 // A local 200 alone doesn't establish that another machine can see status.
 export async function probeBoard({ api, key, local = {}, fetchImpl = fetch,
   pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
-  if (!key) return { skipped: true, message: "No account key to check. Run npx memro-cli connect." };
+  if (!key) return { skipped: true, message: `No account key to check. Run ${cliCommand()} connect.` };
   const session = "doctor:" + randomUUID();
   const resource = "agents/" + session;
   const machine = os.hostname();
@@ -405,7 +406,7 @@ export function keyScope(who) {
   }
   if (who?.key_scope !== "personal") return { label: "Unknown" };
   const hint = who.team_available === true
-    ? "Run npx memro-cli connect and pick your team to join its board."
+    ? `Run ${cliCommand()} connect and pick your team to join its board.`
     : "";
   return { label: "Personal", hint };
 }

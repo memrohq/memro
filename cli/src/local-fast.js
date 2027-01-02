@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import { bloodAsset, installBlood, verifiedBinary } from "./blood-download.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -16,12 +17,12 @@ export function requireFast(platform = process.platform, arch = process.arch) {
   const asset = bloodAsset(platform, arch);
   if (!sqliteAvailable()) throw Error("Fast mode requires node:sqlite to verify the backup. Update Node first.");
   const exe = fastBinary();
-  if (!verifiedBinary(exe, asset)) throw Error("Blood coordinator missing or incompatible. Use memro local on for Node.");
+  if (!verifiedBinary(exe, asset)) throw Error(`Blood coordinator missing or incompatible. Use ${cliCommand()} local on for Node.`);
   try {
     const version = execFileSync(exe, ["--version"], { encoding: "utf8", timeout: 5000, env: { SystemRoot: process.env.SystemRoot } });
     if (version.trim() === "memro-blood 1") return;
   } catch { /* actionable installation error below */ }
-  throw Error("Blood coordinator missing or incompatible. Install the experimental memro-blood binary at " + exe + " or use memro local on.");
+  throw Error("Blood coordinator missing or incompatible. Install the experimental memro-blood binary at " + exe + ` or use ${cliCommand()} local on.`);
 }
 
 function verify(db) {

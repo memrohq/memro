@@ -1,6 +1,7 @@
 // Copyright 2027 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -11,7 +12,7 @@ import { pathToFileURL } from "node:url";
 // becomes a command line, or answers an approval prompt.
 export async function loadAdapter(file) {
   if (!file || !file.endsWith(".mjs") || file.includes("://") || /^[\\/]{2}/.test(file)) {
-    throw Error("Use memro listen --adapter ./trusted-adapter.mjs");
+    throw Error(`Use ${cliCommand()} listen --adapter ./trusted-adapter.mjs`);
   }
   const { onMessage } = await import(pathToFileURL(path.resolve(file)).href);
   if (typeof onMessage !== "function") throw Error("The adapter must export an onMessage function.");
@@ -27,7 +28,7 @@ export async function listen(request, onMessage, { signal, log = console.log, po
   let pending = Promise.resolve();
   async function call(route, body) {
     const res = await request("/coordination/" + route, body, session);
-    if (!res.ok) throw Error("Listener request failed (" + res.status + "). Check memro doctor.");
+    if (!res.ok) throw Error("Listener request failed (" + res.status + `). Check ${cliCommand()} doctor.`);
     return res.data;
   }
   function report(next) {

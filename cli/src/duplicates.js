@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { cliCommand } from "./workspace.js";
 import fs from "node:fs";
 import path from "node:path";
 import { memroHome } from "./home.js";
@@ -41,7 +42,7 @@ export async function duplicates(args) {
   const [project, flag, older, newer] = args;
   if (!project || project.length > 200 || !(args.length === 1 ||
       (args.length === 4 && flag === "--confirm" && older && newer && older !== newer))) {
-    throw Error("Usage: memro duplicates <project-id> [--confirm <older-id> <newest-id>]");
+    throw Error(`Usage: ${cliCommand()} duplicates <project-id> [--confirm <older-id> <newest-id>]`);
   }
   const dir = path.join(memroHome(),".memro");
   const file = path.join(dir,"local-memory.sqlite");

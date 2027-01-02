@@ -9,10 +9,14 @@ import path from "node:path";
 
 async function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-connect-star-"));
+  const bin = path.join(home, "bin");
+  fs.mkdirSync(bin);
+  // These tests cover the star invitation, with the short command already installed.
+  fs.writeFileSync(path.join(bin, process.platform === "win32" ? "memro.cmd" : "memro"), "", { mode: 0o755 });
   const previous = process.env;
   process.env = { ...previous, HOME: home, USERPROFILE: home, MEMRO_HOME: home,
     CODEX_HOME: path.join(home, ".codex"), NO_COLOR: "1", MEMRO_KEYCHAIN: "off",
-    MEMRO_NO_UPDATE_CHECK: "1", MEMRO_DISABLE_AUTO_UPDATE: "1", PATH: path.dirname(process.execPath) };
+    MEMRO_NO_UPDATE_CHECK: "1", MEMRO_DISABLE_AUTO_UPDATE: "1", PATH: bin, npm_config_prefix: path.join(home, "prefix") };
   for (const key of ["MEMRO_API_KEY", "MEMRO_HOOKS_DIR", "CI"]) delete process.env[key];
   t.after(() => {
     process.env = previous;
@@ -88,7 +92,7 @@ test("a missing config or partial setup cannot claim success or consume the invi
   assert.match(failed, /No tool was configured/);
   assert.doesNotMatch(failed, /★|Configuration verified|Restart/);
   const partial = await setup("cursor,codex");
-  assert.match(partial, /memro-cli doctor/);
+  assert.match(partial, /memro doctor/);
   assert.doesNotMatch(partial, /★|Configuration verified|Setup complete|Ask me how to run tests/);
   add.mock.restore();
   assert.match(await connect("--offline"), /★/);
@@ -113,7 +117,7 @@ test("a warning about disabled hooks defers the invitation until a clean run", a
   fs.writeFileSync(settings, JSON.stringify({ disableAllHooks: true }));
   const setup = (...args) => run("connect", "--offline", "--client", "claude-code", ...args);
   const disabled = await setup();
-  assert.match(disabled, /memro-cli doctor/);
+  assert.match(disabled, /memro doctor/);
   assert.doesNotMatch(disabled, /★|Configuration verified/);
   assert.match(await setup("--no-hooks"), /★/);
 });
