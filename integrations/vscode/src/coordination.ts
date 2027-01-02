@@ -17,7 +17,8 @@ export interface Location { resource: string; repo_id: string; checkout: string 
 export interface Claim {
   resource: string; session_id?: string; holder_session?: string;
   reason?: string; intent?: string; expires_at?: string; released_at?: string;
-  repo_id?: string; machine?: string; status?: { task?: string; machine?: string };
+  repo_id?: string; machine?: string; holder?: string;
+  status?: { task?: string; machine?: string; tool?: string; state?: string };
 }
 
 // Keep the wire identity in sync with repoIdentity and locate in cli/src/hook.js.
@@ -70,9 +71,43 @@ function live(c: Claim, now: number) {
     (!c.expires_at || Date.parse(c.expires_at) > now);
 }
 
-// The web board groups an agent heartbeat and its file claims by session.
+// Use the same live sessions for the sidebar and the status bar. Neither
+// an inbox envelope nor a second hold represents another active agent.
+function groupClaims(claims: Claim[], now: number) {
+  const groups = new Map<string, Claim[]>();
+  for (const row of claims) {
+    if (!live(row, now) || row.resource.startsWith('inbox/')) continue;
+    const id = sessionOf(row);
+    if (typeof id !== 'string' || !id.trim()) continue;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id)!.push(row);
+  }
+  return groups;
+}
+
 export function sessionCount(claims: Claim[], now = Date.now()) {
-  return new Set(claims.filter(c => live(c, now)).map(sessionOf).filter(Boolean)).size;
+  return groupClaims(claims, now).size;
+}
+
+function display(value: unknown) {
+  return typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ')
+    .replace(/memro_sk_[\w-]+/gi, '[redacted]').trim() : '';
+}
+
+export function boardSessions(claims: Claim[], now = Date.now()) {
+  return Array.from(groupClaims(claims, now), ([id, rows]) => {
+    const agent = rows.find(r => r.resource === 'agents/' + id);
+    const status = agent?.status;
+    const holds = rows.filter(r => r !== agent);
+    return {
+      id: display(id),
+      tool: display(status?.tool) || display(agent?.holder || holds[0]?.holder),
+      machine: display(status?.machine || agent?.machine || holds[0]?.machine),
+      state: display(status?.state).replace(/_/g, ' '),
+      task: display(status?.task || agent?.intent || agent?.reason || holds[0]?.intent || holds[0]?.reason),
+      resources: [...new Set(holds.map(r => display(r.resource)))],
+    };
+  });
 }
 
 export function holder(claims: Claim[], location: Location, session: string, now = Date.now()) {

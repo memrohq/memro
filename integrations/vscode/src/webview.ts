@@ -3,14 +3,18 @@
 
 import { randomBytes } from 'crypto';
 import * as vscode from 'vscode';
+import { boardSessions, type Claim } from './coordination.js';
 
 export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
     public static readonly viewType = 'memro.memoryExplorer';
     private _view?: vscode.WebviewView;
+    private _workVersion = 0;
+    private _openAgents = false;
 
     constructor(
         private readonly _extensionUri: vscode.Uri,
-        private readonly _getMcpClient: () => Promise<any>
+        private readonly _getMcpClient: () => Promise<any>,
+        private readonly _refreshLive: () => boolean
     ) {}
 
     public resolveWebviewView(
@@ -29,6 +33,13 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
 
         webviewView.webview.onDidReceiveMessage(async (data) => {
             switch (data.type) {
+                case 'ready':
+                    if (this._openAgents) this._view?.webview.postMessage({ type: 'showAgents' });
+                    break;
+                case 'getWork':
+                    this._openAgents = false;
+                    await this._handleWork();
+                    break;
                 case 'search': await this._handleSearch(String(data.query ?? '')); break;
                 case 'getRecent': await this._handleGetRecent(); break;
                 case 'getFeed': await this._handleGetFeed(); break;
@@ -45,9 +56,10 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
         });
     }
 
-    public updateActiveWork(claims: any[]) {
+    public updateActiveWork(claims: Claim[] | undefined) {
+        ++this._workVersion;
         if (this._view) {
-            this._view.webview.postMessage({ type: 'activeWork', claims });
+            this._view.webview.postMessage({ type: 'activeWork', sessions: claims && boardSessions(claims) });
         }
     }
 
@@ -94,6 +106,27 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
         } catch (e) { vscode.window.showErrorMessage('Release failed: ' + e); }
     }
 
+    public async showAgents() {
+        this._openAgents = true;
+        await vscode.commands.executeCommand('memro.memoryExplorer.focus');
+        if (this._openAgents) this._view?.webview.postMessage({ type: 'showAgents' });
+    }
+
+    private async _handleWork() {
+        const version = ++this._workVersion;
+        // Live editor coordination also works with no cloud credentials.
+        if (this._refreshLive()) return;
+        try {
+            const client = await this._getMcpClient();
+            const res = await client.callTool({ name: 'get_active_work', arguments: {} });
+            if (version !== this._workVersion) return;
+            const claims = !res.isError && JSON.parse(res.content[0].text)?.claims;
+            this.updateActiveWork(Array.isArray(claims) ? claims : undefined);
+        } catch {
+            if (version === this._workVersion) this.updateActiveWork(undefined);
+        }
+    }
+
     private async _handleGetFeed() {
         if (!this._view) return;
         try {
@@ -101,19 +134,19 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
             const editor = vscode.window.activeTextEditor;
             const resource = editor ? vscode.workspace.asRelativePath(editor.document.uri) : undefined;
             
-            const [feedRes, contextRes, workRes] = await Promise.all([
+            const [feedRes, contextRes] = await Promise.all([
                 client.callTool({ name: 'get_recent_memories', arguments: { type: 'procedural', limit: 20 } }),
                 resource ? client.callTool({ name: 'get_active_context', arguments: { resource } }) : Promise.resolve({ content: [{ text: '{}' }] }),
-                client.callTool({ name: 'get_active_work', arguments: {} })
             ]);
 
-            this._view.webview.postMessage({ 
-                type: 'feed', 
+            this._view.webview.postMessage({
+                type: 'feed',
                 items: feedRes.content || [],
                 context: contextRes.content?.[0] ? JSON.parse((contextRes.content as any[])[0].text) : { claims: [] },
-                work: workRes.content?.[0] ? JSON.parse((workRes.content as any[])[0].text) : { claims: [] }
             });
-        } catch (e) { this._view.webview.postMessage({ type: 'error', message: String(e) }); }
+        } catch (e) {
+            this._view.webview.postMessage({ type: 'error', message: String(e) });
+        }
     }
 
     /** Inserts a memory at the cursor, after the user confirms: memory content
@@ -210,6 +243,10 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
                     .confidence-bar { height:4px; background:rgba(255,255,255,0.1); border-radius:2px; margin-top:8px; }
                     .confidence-fill { height:100%; background:var(--accent-blue); border-radius:2px; transition:width 0.5s; }
                     .feed-event { display:flex; gap:10px; align-items:flex-start; margin-bottom:12px; padding-bottom:12px; border-bottom:1px solid rgba(255,255,255,0.03); }
+                    #activeWorkList { margin-top: 12px; line-height: 1.5; }
+                    .active-work-item .session-meta { color: var(--vscode-descriptionForeground, #a0aaba); font-size: 11px; margin-top: 2px; }
+                    .active-work-item p { margin: 8px 0; }
+                    .active-work-item code { display: block; font-size: 11px; color: var(--vscode-textLink-foreground, #8fcfff); }
                     .active-work-item { border-left: 2px solid var(--accent-blue); padding-left: 8px; margin-bottom:10px; }
                 </style>
             </head>
@@ -228,6 +265,7 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
                 </div>
                 <div class="tabs">
                     <div class="tab active" data-tab="explorer">Explorer</div>
+                    <div class="tab" data-tab="agents">Agents</div>
                     <div class="tab" data-tab="inspector">Inspector</div>
                     <div class="tab" data-tab="feed">Feed</div>
                 </div>
@@ -239,13 +277,16 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
                         <button class="btn btn-primary" id="evolveBtn">Evolve</button>
                     </div>
                 </div>
+                <div id="agents" class="content">
+                    <button class="btn" id="refreshAgents">Refresh agents</button>
+                    <div id="activeWorkList" aria-live="polite">Checking active sessions…</div>
+                </div>
                 <div id="inspector" class="content">
                     <div style="margin-bottom:15px;">
                         <h4 style="margin:0 0 10px 0; font-size:10px; opacity:0.5; letter-spacing:1px;">CONVERSATIONAL INSPECTOR</h4>
                         <input type="text" id="inspectorQuery" placeholder="Ask about memory (e.g. travel preferences?)">
                     </div>
                     <div id="reasoningContent">
-                        <div id="activeWorkList" style="margin-bottom:20px;"></div>
                         <p style="opacity:0.3; text-align:center; margin-top:40px;">No active reasoning. Query memory to begin.</p>
                     </div>
                 </div>
@@ -283,7 +324,8 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
                                 t.classList.add('active');
                                 const content = document.getElementById(id);
                                 if (content) content.classList.add('active');
-                                if (id === 'feed' || id === 'inspector') {
+                                if (id === 'agents') vscode.postMessage({ type: 'getWork' });
+                                if (id === 'feed') {
                                     vscode.postMessage({ type: 'getFeed' });
                                 }
                             });
@@ -307,11 +349,11 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
                             try {
                                 if(d.type === 'results') renderResults(d.results);
                                 if(d.type === 'reasoning') renderReasoning(d.data);
-                                if(d.type === 'activeWork') renderActiveWork({ claims: d.claims || [] });
+                                if(d.type === 'showAgents') document.querySelector('[data-tab="agents"]').click();
+                                if(d.type === 'activeWork') renderActiveWork(d.sessions);
                                 if(d.type === 'feed') {
                                     renderFeed(d.items);
                                     renderActiveContext(d.context);
-                                    renderActiveWork(d.work);
                                 }
                                 if(d.type === 'error') lists.explorer.innerHTML = '<p style="color:red">Error: ' + esc(d.message) + '</p>';
                             } catch (err) {
@@ -382,25 +424,30 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
                             }).join('') || '<p style="text-align:center; opacity:0.3">All quiet.</p>';
                         }
 
-                        function renderActiveWork(ctx) {
-                            if (!ctx || !Array.isArray(ctx.claims) || !ctx.claims.length) {
-                                lists.activeWork.innerHTML = '<p style="font-size:10px; opacity:0.3; text-align:center;">No active work in session.</p>';
+                        function renderActiveWork(sessions) {
+                            const list = lists.activeWork;
+                            list.replaceChildren();
+                            if (!sessions?.length) {
+                                list.textContent = sessions ? 'No active sessions.' : 'Coordination unavailable.';
                                 return;
                             }
-                            lists.activeWork.innerHTML = \`
-                                <h4 style="margin:0 0 10px 0; font-size:10px; color:var(--accent-blue); letter-spacing:1px;">ACTIVE WORK</h4>
-                                \${ctx.claims.map(c => {
-                                    const resName = c.resource ? String(c.resource).split('/').pop() : 'Workspace';
-                                    return \`<div class="card active-work-item" style="margin-bottom:8px; padding:8px;">
-                                            <div style="display:flex; justify-content:space-between; align-items:center;">
-                                                <b style="font-size:11px; color:white;">\${esc(resName)}</b>
-                                                <span style="font-size:9px; opacity:0.5;">\${esc(c.heartbeat_at || c.created_at || c.timestamp || '')}</span>
-                                            </div>
-                                            <div style="font-size:10px; margin-top:4px;">👤 \${esc(c.session_id || c.holder_session || c.agent || 'Unknown')}</div>
-                                            <div style="font-size:10px; opacity:0.7; margin-top:4px; font-style:italic;">\${esc(c.reason)}</div>
-                                        </div>\`;
-                                }).join('')}
-                            \`;
+                            const add = (parent, tag, value) => {
+                                const el = document.createElement(tag);
+                                el.textContent = value;
+                                parent.appendChild(el);
+                                return el;
+                            };
+                            add(list, 'h4', 'Active sessions · ' + sessions.length);
+                            for (const s of sessions) {
+                                const card = add(list, 'div', '');
+                                card.className = 'card active-work-item';
+                                card.style.overflowWrap = 'anywhere';
+                                add(card, 'strong', [s.tool || s.id, s.machine].filter(Boolean).join(' on '));
+                                const meta = [s.tool && s.id, s.state].filter(Boolean).join(' · ');
+                                if (meta) add(card, 'div', meta).className = 'session-meta';
+                                if (s.task) add(card, 'p', s.task);
+                                for (const resource of s.resources) add(card, 'code', resource);
+                            }
                         }
 
                         function renderActiveContext(ctx) {
@@ -428,6 +475,7 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
                             }
                         });
 
+                        document.getElementById('refreshAgents').addEventListener('click', () => vscode.postMessage({ type: 'getWork' }));
                         document.getElementById('refreshBtn').addEventListener('click', () => vscode.postMessage({ type: 'getRecent' }));
                         document.getElementById('evolveBtn').addEventListener('click', () => vscode.postMessage({ type: 'evolve' }));
                         
@@ -438,6 +486,7 @@ export class MemoryWebviewProvider implements vscode.WebviewViewProvider {
                         });
 
                         // Initial load
+                        vscode.postMessage({ type: 'ready' });
                         vscode.postMessage({ type: 'getRecent' });
                         vscode.postMessage({ type: 'getFeed' });
                     })();

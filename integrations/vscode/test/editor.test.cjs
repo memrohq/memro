@@ -28,12 +28,13 @@ const editor = {
   },
 };
 const load = Module._load;
-let extension;
+let extension, MemoryWebviewProvider;
 try {
   Module._load = function(name, ...args) {
     return name === 'vscode' ? editor : load.call(this, name, ...args);
   };
   extension = require('../dist/extension.js');
+  ({ MemoryWebviewProvider } = require('../dist/webview.js'));
 } finally { Module._load = load; }
 
 async function until(condition) {
@@ -80,6 +81,39 @@ test('the board count groups live sessions and excludes released, expired and in
   assert.equal(sessionCount([row, { ...row, resource: 'agents/a' }, { resource: 'shop/b', holder_session: 'b' },
     { ...row, session_id: 'c', released_at: 'now' }, { ...row, session_id: 'd', expires_at: 'bad' },
     { ...row, session_id: 'e', expires_at: new Date(0).toISOString() }, {}]), 2);
+});
+
+test('sidebar live sessions survive a late cloud feed and a memory outage', async () => {
+  const messages = [];
+  let receive, finish, live = false;
+  const client = {
+    async callTool({ name }) {
+      if (name === 'get_active_work') {
+        assert.equal(live, false, 'live board must not make a duplicate cloud query');
+        return new Promise(resolve => { finish = resolve; });
+      }
+      if (live) throw Error('memory offline');
+      return { content: [] };
+    },
+  };
+  const provider = new MemoryWebviewProvider({}, async () => client, () => {
+    if (live) provider.updateActiveWork([{ session_id: 'codex:2', resource: 'shop/src/cart.ts' }]);
+    return live;
+  });
+  provider.resolveWebviewView({ webview: {
+    onDidReceiveMessage(cb) { receive = cb; },
+    postMessage(msg) { messages.push(msg); },
+  } });
+  const slow = receive({ type: 'getWork' });
+  await until(() => !!finish);
+  live = true;
+  await receive({ type: 'getWork' });
+  await receive({ type: 'getFeed' });
+  finish({ content: [{ text: '{"claims":[]}' }] });
+  await slow;
+  assert.deepEqual(messages.filter(m => m.type === 'activeWork').map(m => m.sessions[0].id), ['codex:2']);
+  assert.ok(messages.every(m => !('work' in m)));
+  assert.ok(messages.some(m => m.type === 'error'));
 });
 
 const engines = [['Node']];
