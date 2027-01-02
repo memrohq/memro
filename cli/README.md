@@ -205,7 +205,8 @@ The parser accepts a single explicit statement per line with a simple name,
 path or issue number at each end. It recognizes uses, depends on, implements,
 implemented by, implemented, replaces, contradicts, decided by, decided to use,
 assigned to, tested by and affects. It skips fenced notes and ambiguous prose.
-Historical queries show the source notes without current links in the terminal.\nIt examines the first 64 lines and returns at most eight links per note.
+Historical queries show the source notes without current links in the terminal.
+It examines the first 64 lines and returns at most eight links per note.
 These are recorded statements. Check the live board for current ownership.
 No extra model or database is required. Normal ranking and hook behavior stay
 unchanged.
