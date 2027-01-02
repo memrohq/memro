@@ -546,7 +546,7 @@ export function activate(context: vscode.ExtensionContext) {
     const root = uri && rootFor(uri);
     const check = enabled('checkOnOpen') || (enabled('autoClaimOnEdit') && editor?.document.isDirty);
     if (!enabled('checkOnOpen') && !enabled('autoClaimOnEdit')) {
-      provider.updateActiveWork([]);
+      // The Agents tab owns its manual query when automatic checks are off.
       updateStatusBar();
       return;
     }

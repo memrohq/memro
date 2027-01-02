@@ -116,6 +116,47 @@ test('sidebar live sessions survive a late cloud feed and a memory outage', asyn
   assert.ok(messages.some(m => m.type === 'error'));
 });
 
+test('switching files with automatic checks off preserves pending and loaded manual sessions', async t => {
+  const subscriptions = [], messages = [];
+  const previous = { ...editor.window };
+  const previousWorkspace = { ...editor.workspace };
+  t.after(() => {
+    for (const item of subscriptions) item.dispose();
+    extension.deactivate();
+    editor.window = previous;
+    editor.workspace = previousWorkspace;
+  });
+  let provider, receive, finish;
+  Object.assign(editor.window, {
+    activeTextEditor: undefined,
+    createStatusBarItem: () => ({ ...noop(), show() {} }),
+    registerWebviewViewProvider(name, value) { provider = value; return noop(); },
+  });
+  Object.assign(editor.workspace, {
+    isTrusted: true, getConfiguration: () => ({ get: () => false }),
+    getWorkspaceFolder: () => undefined,
+  });
+  extension.activate({ subscriptions, secrets: { get() { assert.fail('automatic lookup'); } } });
+  provider._getMcpClient = async () => ({ callTool: () => new Promise(resolve => { finish = resolve; }) });
+  provider.resolveWebviewView({ webview: {
+    onDidReceiveMessage(cb) { receive = cb; },
+    postMessage(msg) { messages.push(msg); },
+  } });
+  const switchFile = fsPath => {
+    editor.window.activeTextEditor = { document: { uri: { scheme: 'file', fsPath } } };
+    events.open();
+  };
+  const query = receive({ type: 'getWork' });
+  await until(() => !!finish);
+  switchFile('a.ts');
+  assert.deepEqual(messages, []);
+  finish({ content: [{ text: JSON.stringify({ claims: [{ session_id: 'codex:1', resource: 'shop/a.ts' }] }) }] });
+  await query;
+  switchFile('b.ts');
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].sessions[0].id, 'codex:1');
+});
+
 const engines = [['Node']];
 if (process.env.MEMRO_BLOOD_TEST_BINARY) engines.push(['Blood', process.env.MEMRO_BLOOD_TEST_BINARY]);
 for (const [name, binary] of engines) test(name + ' warns on open and edit and opens a scoped read-only local board', async t => {

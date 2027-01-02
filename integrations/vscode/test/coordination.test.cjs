@@ -277,3 +277,13 @@ test('sidebar groups heartbeats and live holds, preserving distinct paths and ta
     { id: 'vscode:2', tool: '', machine: 'PC', state: '', task: 'Writing tests', resources: ['shop/test.ts'] },
   ]);
 });
+
+test('sidebar uses the first meaningful task across all holds when no heartbeat is present', () => {
+  const { boardSessions } = require('../dist/coordination.js');
+  const rows = [
+    { resource: 'shop/a', session_id: 'c:1', intent: '  ' },
+    { resource: 'shop/b', session_id: 'c:1', reason: 'Fix parser' },
+    { resource: 'shop/c', session_id: 'c:1', intent: 'Another task' },
+  ];
+  assert.equal(boardSessions(rows)[0].task, 'Fix parser');
+});

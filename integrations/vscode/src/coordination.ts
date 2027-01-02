@@ -104,7 +104,8 @@ export function boardSessions(claims: Claim[], now = Date.now()) {
       tool: display(status?.tool) || display(agent?.holder || holds[0]?.holder),
       machine: display(status?.machine || agent?.machine || holds[0]?.machine),
       state: display(status?.state).replace(/_/g, ' '),
-      task: display(status?.task || agent?.intent || agent?.reason || holds[0]?.intent || holds[0]?.reason),
+      task: display(status?.task) || display(agent?.intent) || display(agent?.reason) ||
+        holds.map(r => display(r.intent) || display(r.reason)).find(Boolean) || '',
       resources: [...new Set(holds.map(r => display(r.resource)))],
     };
   });
