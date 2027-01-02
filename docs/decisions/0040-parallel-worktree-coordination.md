@@ -48,6 +48,9 @@ agent's worktree.
   through its hook in the checkout it returned to. Its fresh status retires
   the old synced presence without releasing any files or another session's
   lease. A later sync of the old report does not count as a new visit.
+  For worktree ownership, a newer direct report from the same session
+  supersedes a synced copy of a cloud grant, but Memro still checks
+  per-file claims.
 - Changed file names and line ranges travel only when `share_intents` is on;
   cap them at 100 files and 20 ranges per file. Status is v1 and carries no
   source content. Hook integrations use git, the local coordinator and server,
