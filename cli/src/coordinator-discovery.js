@@ -77,10 +77,12 @@ function writerBusy() {
   }
 }
 
-function unavailable(local, localOnly) {
-  // A signed-in observer can be using a cloud-backed daemon, which
-  // deliberately has no offline writer lock.
-  if (validPort(local.port) && running(local.pid) && (!localOnly || writerBusy())) {
+// A signed-in daemon has no SQLite writer lock. Only a failed bind, not
+// a live (possibly reused) PID, establishes that its port is occupied.
+export const portOccupiedExit = 4;
+
+function unavailable(local, localOnly, portOccupied = false) {
+  if (validPort(local.port) && (localOnly ? running(local.pid) && writerBusy() : portOccupied)) {
     return new CoordinatorError("unreachable", "Local coordinator is running but unreachable from here. Check that the sandbox or firewall allows 127.0.0.1:" + local.port + ".");
   }
   return new CoordinatorError("not_running", "Local coordinator is not running. Run `memro doctor` in a shell that can start Node, then launch your agents from that shell.");
@@ -119,9 +121,11 @@ export async function discoverCoordinator(script, { verify = true, localOnly = t
       if (error.code === "unreachable") throw error;
     }
     if (!waitingForWinner && (child.exitCode !== null || child.signalCode)) {
-      if (!writerBusy()) break;
+      // An installed observer may launch a local writer even without
+      // offline credentials. Its sibling can still be preparing SQLite.
+      if (localOnly ? !writerBusy() : child.exitCode === portOccupiedExit) break;
       waitingForWinner = true;
     }
   }
-  throw unavailable(registration(), localOnly);
+  throw unavailable(registration(), localOnly, child.exitCode === portOccupiedExit);
 }
