@@ -624,19 +624,20 @@ func readTask(ctx context.Context, q interface {
 	return t, nil
 }
 
-// TaskNotice formats an inbox message from the locked, updated task. It
-// must not perform I/O. A nil result means there is no agent recipient.
-type TaskNotice func(*Task) *Intent
+// TaskNotice formats an inbox message from the prior state and updated
+// task under the same lock. It must not perform I/O. Return nil when
+// there is no agent recipient.
+type TaskNotice func(from string, task *Task) *Intent
 
 // Read before commit so the response, events and notices all refer to the
 // same attempt, even when another worker acts immediately after commit.
-func commitTaskWithNotices(ctx context.Context, tx pgx.Tx, scope, id string, notices []TaskNotice) (*Task, error) {
+func commitTaskWithNotices(ctx context.Context, tx pgx.Tx, scope, id, from string, notices []TaskNotice) (*Task, error) {
 	t, err := readTask(ctx, tx, scope, id)
 	if err != nil {
 		return nil, err
 	}
 	for _, build := range notices {
-		n := build(t)
+		n := build(from, t)
 		if n == nil {
 			continue
 		}
@@ -1350,7 +1351,7 @@ func (s *Store) TransitionTask(ctx context.Context, scope, id string, worker Tas
 			return nil, err
 		}
 	}
-	return commitTaskWithNotices(ctx, tx, scope, id, notices)
+	return commitTaskWithNotices(ctx, tx, scope, id, from, notices)
 }
 
 func (s *Store) AskTaskQuestion(ctx context.Context, scope, id, attemptID, text, kind string, worker TaskWorkerIdentity, notices ...TaskNotice) (*Task, error) {
@@ -1391,7 +1392,7 @@ func (s *Store) AskTaskQuestion(ctx context.Context, scope, id, attemptID, text,
 	if err = s.appendTaskEvent(ctx, tx, id, scope, "question_asked", &attemptID, a, &from, &to, text); err != nil {
 		return nil, err
 	}
-	return commitTaskWithNotices(ctx, tx, scope, id, notices)
+	return commitTaskWithNotices(ctx, tx, scope, id, from, notices)
 }
 
 func (t *Task) pendingQuestion() bool {
@@ -1602,7 +1603,7 @@ func (s *Store) FinishTask(ctx context.Context, scope, id, to, prURL, commit, no
 	} else if err = s.blockDependentsTx(ctx, tx, scope, id, "dependency cancelled"); err != nil {
 		return nil, err
 	}
-	return commitTaskWithNotices(ctx, tx, scope, id, notices)
+	return commitTaskWithNotices(ctx, tx, scope, id, from, notices)
 }
 
 func (s *Store) RecoverTask(ctx context.Context, scope, id, action, attemptID, note string, actor TaskActor) (*Task, error) {
