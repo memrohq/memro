@@ -927,7 +927,7 @@ export async function importOffline(creds, { requestFn = request, file = memoryF
   try {
     for (let i = 0; i < memories.length; i += 500) {
       const items = memories.slice(i, i + 500).filter((m) => typeof m?.content === "string" && m.content.trim()).map((m) => ({
-        content: m.content, memory_type: m.memory_type || "semantic", ...(m.importance && { importance: m.importance }),
+        content: m.content, memory_type: m.memory_type || "semantic", importance: m.importance ?? 2,
         ...(m.project_id ? { project_id: m.project_id } : { scope: "global" }),
         ...(m.created_at ? { document_date: m.created_at } : {}),
         ...(m.session_id && { session_id: m.session_id }),

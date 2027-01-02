@@ -319,8 +319,9 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 				preferProject(order, meta.own, selectionScores)
 			}
 		}
-		preferEvidence(order, selectionScores, trusted)
+		// The stable evidence pass keeps trusted sources ahead on tied scores.
 		preferImportance(order, selectionScores, meta.importance)
+		preferEvidence(order, selectionScores, trusted)
 		switch {
 		case q.MMRDiversity:
 			order = pickMMR(order, meta.group, meta.content, selectionScores, shortlist, perSession)
