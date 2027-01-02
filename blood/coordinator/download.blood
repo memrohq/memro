@@ -52,7 +52,7 @@ priv fn download_advice(server: Endpoint, who: str, repo: str, file: str) -> str
     for i in 0..rows.len() {
         let row = rows.at(i) ?? continue
         let peer = note_field(row,"session_id")
-        let path = note_field(row,"resource")
+        let path = std.text.replace(note_field(row,"resource"),"\\","/")
         if peer == who || peer.len() > 80 || !board_recipient(peer) || peer.starts_with(":") || peer.ends_with(":") || peer.contains("::") ||
             !path.starts_with("$repo/") || !note_field(row,"repo_id").is_empty() || note_field(row,"agent") != "local" ||
             note_field(row,"lease_id").is_empty() || !note_field(row,"released_at").is_empty() { continue }

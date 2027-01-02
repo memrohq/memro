@@ -79,10 +79,22 @@ exists before relying on it.
 
 ### Update an existing installation
 
-With npx, run `npx memro-cli@latest doctor` on each computer. This requests the
-current CLI and refreshes older installed hooks if automatic updates are on.
-For a global installation, run `npm install -g memro-cli@latest` followed by
-`memro doctor`. Restart the tools after their hooks change.
+Interactive commands such as `status`, `doctor` and `task list` check npm at most
+once a day and print a short notice when a newer stable release is available.
+Offline and local-stack sessions, CI and non-interactive output skip the check.
+Set `MEMRO_NO_UPDATE_CHECK=1` to disable it.
+
+- With npx, run `npx memro-cli@latest doctor` on each computer. This runs the
+  latest CLI and refreshes older hooks when automatic hook updates are enabled.
+- With a global installation, run `memro update --check` to check now, then
+  `memro update` to install the release. Restart tools whose hooks changed.
+
+### Count tasks
+
+Run `npx memro-cli@latest task list --repo memro --count` with your repository
+name to see totals by state, including completed tasks. Omit `--repo memro`
+for all repositories or `--count` to include task details. This counts Memro
+tasks separately from GitHub issues.
 
 ### Receive messages in a regular terminal
 

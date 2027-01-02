@@ -194,7 +194,9 @@ Usage
   npx memro-cli task assign <id> <assignee> [--machine <name>]
   npx memro-cli task check "<title>" --paths a,b [--repo <repo>] [--brief <text>]
   npx memro-cli task suggest <id>   Show idle handoff candidates without assigning work
-  npx memro-cli task list|show|answer|approve|changes <id> [text]
+  npx memro-cli task list [--repo <repo>] [--state <state>] [--assignee <id>] [--count]
+                             Show task totals by state. Use --count to omit details.
+  npx memro-cli task show|answer|approve|changes <id> [text]
   npx memro-cli task graph [--repo <repo>]
   npx memro-cli task queue --repo <owner/repo> [--target <branch>] [--task-repo <id>] [--check | --replay <new-dir> [--after-merge <PR>] [--verify-image sha256:<id>]]
                              Preview GitHub PR order, dependencies and overlaps.
@@ -401,11 +403,17 @@ export function parseArgs(argv) {
   return opts;
 }
 
-export function taskListText(result) {
+export function taskListText(result, countOnly = false) {
   const tasks = Array.isArray(result) ? result : result?.tasks || result?.items;
   if (!Array.isArray(tasks)) return null;
-  if (!tasks.length) return "No tasks found.";
-  return tasks.map((task) => [
+  const states = new Map();
+  for (const { state } of tasks) {
+    if (state) states.set(state, (states.get(state) || 0) + 1);
+  }
+  const summary = [`${tasks.length} task${tasks.length === 1 ? "" : "s"}`,
+    ...Array.from(states, ([state, n]) => `${n} ${state}`)].join(" · ");
+  if (countOnly || !tasks.length) return summary;
+  return summary + "\n" + tasks.map((task) => [
     `${task.title || "Untitled task"}${task.id ? ` (${task.id})` : ""}`,
     `  Paths: ${task.paths?.length ? task.paths.join(", ") : "none"}`,
     `  Assignee: ${task.assignee || "unassigned"}`,
@@ -2886,7 +2894,8 @@ export async function main(argv) {
   if (opts.command !== "disconnect") autoUpdateHooks();
   // Don't contact npm while a new user is still choosing local or hosted.
   const choosingMode = opts.command === "connect" && interactive() && !opts.yes && !opts.clients && !opts.apiExplicit;
-  const notice = !choosingMode && UPDATE_NOTICE_COMMANDS.has(opts.command)
+  const listingTasks = opts.command === "task" && opts.args[0] === "list";
+  const notice = !choosingMode && (UPDATE_NOTICE_COMMANDS.has(opts.command) || listingTasks)
     ? updateNotice({ current: cliVersion(), offline: opts.offline || offline() || !!readCredentials(CREDENTIALS(), false)?.local_stack }).catch(() => "") : null;
   const result = await runCommand(opts);
   const line = await notice;
@@ -3006,11 +3015,13 @@ async function runCommand(opts) {
           console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
         } });
       }
-      return taskCommand(opts.args, { api, key,
+      const countOnly = opts.args[0] === "list" && opts.args.includes("--count");
+      const args = countOnly ? opts.args.filter(arg => arg !== "--count") : opts.args;
+      return taskCommand(args, { api, key,
         onAssigned: task => wakeAssigned(task, { lookup: to => agentStatus(api, key, to) }),
         humanToken: personToken(api), session, project: projectOf(process.cwd()), out: (value) => {
         if (opts.args[0] === "queue" && value?.verification === "incomplete") process.exitCode = 1;
-        const formatted = opts.args[0] === "list" ? taskListText(value) : null;
+        const formatted = opts.args[0] === "list" ? taskListText(value, countOnly) : null;
         console.log(formatted || JSON.stringify(value, null, 2));
       } });
     }

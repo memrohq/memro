@@ -201,16 +201,19 @@ function downloadSignal(file) {
 
 export function liveDownloadCheck(claims, session, { repo, files, repoID }, now = Date.now()) {
   if (!validSession(session) || !repo || files.length !== 1 || !Array.isArray(claims) || claims.length > 500) return "";
-  const mine = downloadSignal(files[0]);
+  if (typeof files[0] !== "string") return "";
+  const edited = files[0].replace(/\\/g, "/");
+  const mine = downloadSignal(edited);
   if (!mine) return "";
   let owner = session, paired = false;
   for (const row of claims) {
     const peer = row?.session_id;
     if (!validSession(peer) || peer === session || row.agent !== "local" || !row.lease_id || row.released_at || !(Date.parse(row.expires_at) > now) ||
-        (row.repo_id || "") !== repoID || typeof row.resource !== "string" ||
-        !row.resource.startsWith(repo + "/")) continue;
-    const file = row.resource.slice(repo.length + 1);
-    if (pathsOverlap(files[0], file)) continue;
+        (row.repo_id || "") !== repoID || typeof row.resource !== "string") continue;
+    const resource = row.resource.replace(/\\/g, "/");
+    if (!resource.startsWith(repo + "/")) continue;
+    const file = resource.slice(repo.length + 1);
+    if (pathsOverlap(edited, file)) continue;
     const other = downloadSignal(file);
     if (other?.word !== mine.word) continue;
     if (peer < owner) owner = peer;
