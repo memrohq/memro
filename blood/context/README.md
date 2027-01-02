@@ -51,6 +51,20 @@ Ordinary search and its index remain independent. This is a filter for one
 MCP process, not an access boundary for other tools or a guarantee about
 what an agent will say.
 
+## Preview a task on the offline board
+
+Open the private link from `memro board --web` (standalone Blood uses
+`board --web`). Check **Preview optional MCP context** and search for a task.
+The preview simulates full MCP with `MEMRO_CONTEXT=1` and default limits
+(10 notes, about 300 tokens). It does not enable filtering in any client.
+Lite, custom limits and later changes to the store or policy can change the answer.
+
+Only the selected notes and counts of omissions among eligible search hits
+reach the preview. Notes denied before ranking are never counted. Missing,
+changed or mismatched policy leaves the preview empty and claims visible.
+Uncheck the box to return to ordinary project history. The preview does
+not record tool use or grant permission to act.
+
 ## Standalone Blood selector
 
 From `blood/coordinator`, run `blood --frozen test` and

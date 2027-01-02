@@ -128,7 +128,8 @@ priv fn rule_links(mem: Memory, visible: Vec<bool>) -> Map<u64,u64> {
     links
 }
 
-priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str, hybrid: bool, now: u64, board: Option<str> = .None) -> http.Response needs { std.sys.Fs } {
+priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str, hybrid: bool, now: u64,
+    board: Option<str> = .None, preview: Option<ContextPreview> = .None) -> http.Response needs { std.sys.Fs } {
     if mem.poisoned { return error_reply(503,"storage unavailable") }
     let dashboard_view = board is .Some(_)
     let window = recall_window(field(args,"query"),now)
@@ -276,6 +277,14 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
             hit.insert("contradiction",std.json.ObjectBuilder.finish(move detail))
         }
         results.push(move hit)
+    }
+    if preview is .Some(view) {
+        let hits = std.json.Value.parse(std.json.encode(results)) ?? .Null
+        let input: Map<str,std.json.Value> = Map.new()
+        input.insert("query",string(field(args,"query")))
+        let page = context_page(hits,input,view.policy,true) ?? .Null
+        if (std.sys.Fs.read_text(std.path.join(dir,"context-policy.json")) ?? "") != view.before { page = .Null }
+        return board_response(dir,view.machine,now,[],.Some(page))
     }
     if board is .Some(machine) { return board_response(dir,machine,now,results) }
     let mode = if meaning.is_empty() { "keyword" } else { "hybrid" }
