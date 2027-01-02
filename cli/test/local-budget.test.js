@@ -215,6 +215,50 @@ for (const engine of ["Node", "Blood"]) test(engine + " duplicate preview, expli
   }
 });
 
+for (const engine of ["Node", "Blood"]) test(engine + " scoped recall keeps the project decision above global benchmarks (#492)", {
+  skip: engine === "Blood" && !process.env.MEMRO_BLOOD_TEST_BINARY,
+}, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memro-project-recall-"));
+  const file = path.join(home, ".memro", "local-memory.json");
+  const stops = [];
+  t.after(async () => {
+    for (const stop of stops) await stop();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 8 });
+  });
+  fs.mkdirSync(path.dirname(file));
+  const db = createLocalMemory({ file });
+  const query = "push notification retry";
+  const decision = "Push notification retry policy: we decided to retry once on a 410 because the device token may have rotated.";
+  try {
+    for (let i = 0; i < 8; i++) {
+      assert.equal(db.remember({ content: "Push notification retry benchmark " + i +
+        ": notification delivery retry timings for the push service." })[0], 200);
+    }
+    assert.equal(db.remember({ project_id: "other", content: query })[0], 200);
+    assert.equal(db.remember({ project_id: "shop", content: decision })[0], 200);
+  } finally { await db.close(); }
+  let search;
+  if (engine === "Blood") {
+    const { port, token } = await startBlood(home, false, stops);
+    assert.ok(port > 0 && port !== 47817);
+    search = async args => {
+      const res = await fetch("http://127.0.0.1:" + port + "/search?" + new URLSearchParams(args), {
+        headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+  } else {
+    const mem = createLocalMemory({ file });
+    stops.push(() => mem.close());
+    search = async args => (await mem.search(args))[1];
+  }
+  const args = { query, mode: "keyword", project_id: "shop", limit: "1" };
+  assert.equal((await search(args)).results[0].content, decision);
+  assert.match((await search({ ...args, query: query + " benchmark" })).results[0].content, /benchmark/);
+  assert.equal((await search({ ...args, project_id: "other" })).results[0].content, query);
+});
+
 test("a skipped or oversized memory cannot reserve a session's place", () => {
   const rows = [
     { content: "A".repeat(800), session_id: "a" },
