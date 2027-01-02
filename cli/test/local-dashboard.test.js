@@ -301,6 +301,51 @@ test("ticket expiration and malformed input never expose the underlying coordina
   assert.equal((await request("/dashboard/view", ticket, { query: "" })).code,401);
 });
 
+for (const [name,binary] of engines) test(name + " agent-supplied source and link travel together through local MCP", async t => {
+  const { port, token } = await start(t, binary);
+  const request = client(port);
+  const home = process.env.MEMRO_HOME;
+  const args = binary ? ["--mcp"] : ["--input-type=module","-e",
+    'import { serveMCP } from ' + JSON.stringify(new URL("../src/mcp-local.js", import.meta.url).href) + '; await serveMCP()'];
+  const content = "Source: src/cart.ts:42 at abc123";
+  const relationship = "Cart depends on Billing.";
+  const inputs = [
+    { content, relationship },
+    { content: "No provenance", relationship },
+    { content, relationship: "Cart depends on Billing or Orders." },
+    { content, relationship: "Cart assigned to Codex." },
+    { content, relationship: "Cart replaces Orders." },
+    { content, relationship: "Cart depends on Cart." },
+    { content, relationship: relationship + "\nCart uses Tax." },
+    { content: "Source: " + "a".repeat(9990), relationship },
+    { content: "Source: token=synthetic12345", relationship },
+    { content: "Source: ```", relationship },
+  ];
+  const messages = [{ method:"tools/list" }, ...inputs.map(fields => ({ method:"tools/call",
+    params:{ name:"remember", arguments:{ ...fields, project_id:"shop",holder_session:"codex:1234abcd" } } }))];
+  const lines = await new Promise((resolve,reject) => {
+    const child = execFile(binary || process.execPath,args,{ cwd:home, timeout:12000, env:{
+      HOME:home, USERPROFILE:home, MEMRO_HOME:home, MEMRO_LOCAL_PORT:String(port), MEMRO_KEYCHAIN:"off",
+      PATH:"", SystemRoot:process.env.SystemRoot,
+    } }, (err,out) => err ? reject(err) : resolve(out));
+    child.stdin.end(messages.map((m,id)=>JSON.stringify({jsonrpc:"2.0",id,...m})).join("\n")+"\n");
+  });
+  const [list, ok, ...bad] = lines.trim().split("\n").map(s => JSON.parse(s).result);
+  assert.equal(list.tools[0].inputSchema.properties.relationship.maxLength,280);
+  const id = JSON.parse(ok.content[0].text).id;
+  assert.ok(id);
+  assert.equal(bad.length,inputs.length-1);
+  for (const failed of bad) assert.equal(failed.isError,true);
+  const { ticket } = JSON.parse((await request("/dashboard/ticket",token,{project_id:"shop"})).text);
+  const view = JSON.parse((await request("/dashboard/view",ticket,{graph_query:""})).text);
+  assert.equal(view.results.length,1);
+  assert.equal(view.results[0].id,id);
+  assert.equal(view.results[0].content,content+"\n"+relationship);
+  assert.equal(view.results[0].saved_by,"codex:1234abcd");
+  assert.deepEqual(view.results[0].links,[{from:"Cart",to:"Billing",relation:"depends_on",line:"2"}]);
+  assert.deepEqual(view.claims,[]);
+});
+
 for (const [name,binary] of engines) test(name + " claim_task and get_active_work name the same live holder", async t => {
   const { port, token } = await start(t, binary);
   const request = client(port);

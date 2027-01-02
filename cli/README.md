@@ -224,6 +224,27 @@ These are recorded statements. Check the live board for current ownership.
 No extra model or database is required. Normal ranking and hook behavior stay
 unchanged.
 
+### Let a connected agent record a relationship
+
+The full offline MCP `remember` tool accepts an optional `relationship`
+along with a one-line source. The agent already working on the task can
+supply both in a single save without calling a separate extractor.
+
+```json
+{
+  "content": "Source: src/checkout.ts:42 at abc123",
+  "relationship": "Checkout depends on billing.ts."
+}
+```
+
+Use a verified file reference or dated user decision after checking recall.
+Keep one fact per call. Leave out private material and guesses. Memro stores
+two lines under one memory ID. It checks syntax and keeps the saving agent
+label, but cannot prove a source citation is truthful. An assertion cannot
+change a claim, resolve a contradiction or replace an older decision via
+this field. Lite clients retain the original schema. The coding agent decides
+whether to use the field and its usual inference and privacy settings apply.
+
 ### Sources and history
 
 To check where an answer came from, run `memro recall --sources "topic"`.
