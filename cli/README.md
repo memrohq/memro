@@ -403,8 +403,10 @@ to start the CLI server alone.
 For a local handoff, use the session IDs from `memro agents`. A worker
 can pick up an assignment after a server restart, and the assigning agent
 receives the completion note through its hooks. For tasks dispatched with
-`--review agent`, the assigning agent can request changes. The worker's
-session recovers feedback for each visible correction after compaction.
+`--review agent`, the assigning agent can request changes. Its inbox confirms
+when the worker resumes the correction and when a person approves the result.
+Resuming work does not grant approval. The reviewer's note goes to the worker.
+The worker's session recovers feedback for each visible correction after compaction.
 If review history stays unavailable after a retry, the recovery note marks
 the review status unknown. Check the task before continuing. The local API
 key cannot grant human approval.

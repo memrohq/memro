@@ -466,7 +466,7 @@ func (s *Server) coordinationTaskFinish(w http.ResponseWriter, r *http.Request) 
 		httpError(w, 400, "merge_commit must be a commit SHA")
 		return
 	}
-	t, err := s.store.FinishTask(r.Context(), coordinationScope(a), id, req.State, req.PRURL, req.MergeCommit, safeTaskText(req.Note), taskActor(a, taskSession(r, a)), func(t *store.Task) *store.Intent {
+	t, err := s.store.FinishTask(r.Context(), coordinationScope(a), id, req.State, req.PRURL, req.MergeCommit, safeTaskText(req.Note), taskActor(a, taskSession(r, a)), func(_ string, t *store.Task) *store.Intent {
 		done := "is done"
 		if t.State == "cancelled" {
 			done = "was cancelled"
@@ -816,8 +816,13 @@ func (s *Server) coordinationTaskTransition(w http.ResponseWriter, r *http.Reque
 	}
 	actor := taskActor(a, worker.Session)
 	scope := coordinationScope(a)
-	t, err := s.store.TransitionTask(r.Context(), scope, id, worker, req.To, note, req.Result, req.AttemptID, actor, func(t *store.Task) *store.Intent {
+	t, err := s.store.TransitionTask(r.Context(), scope, id, worker, req.To, note, req.Result, req.AttemptID, actor, func(from string, t *store.Task) *store.Intent {
 		switch t.State {
+		case "running":
+			// A first start or an answered question isn't a correction pickup.
+			if from == "changes_requested" && t.Review == "agent" {
+				return taskNotice(r, a, t, taskCreator(t), "is being revised. The worker picked up the requested changes.")
+			}
 		case "review_required":
 			notice := "is ready for review. A person must approve."
 			if t.Review == "agent" {
@@ -872,7 +877,7 @@ func (s *Server) coordinationTaskQuestion(w http.ResponseWriter, r *http.Request
 	}
 	req.Text = safeTaskText(req.Text)
 	scope := coordinationScope(a)
-	t, err := s.store.AskTaskQuestion(r.Context(), scope, id, req.AttemptID, req.Text, req.Kind, taskWorker(r, a), func(t *store.Task) *store.Intent {
+	t, err := s.store.AskTaskQuestion(r.Context(), scope, id, req.AttemptID, req.Text, req.Kind, taskWorker(r, a), func(_ string, t *store.Task) *store.Intent {
 		return taskNotice(r, a, t, taskCreator(t), "has a question: "+req.Text)
 	})
 	if errors.Is(err, store.ErrTaskFenced) {
@@ -1011,7 +1016,7 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 	if req.Decision == "changes" {
 		to = "changes_requested"
 	}
-	updated, err := s.store.TransitionTask(r.Context(), scope, id, store.TaskWorkerIdentity{}, to, req.Note, nil, req.AttemptID, taskActor(a, taskSession(r, a)), func(t *store.Task) *store.Intent {
+	updated, err := s.store.TransitionTask(r.Context(), scope, id, store.TaskWorkerIdentity{}, to, req.Note, nil, req.AttemptID, taskActor(a, taskSession(r, a)), func(_ string, t *store.Task) *store.Intent {
 		verdict := "was approved"
 		if to == "changes_requested" {
 			verdict = "needs changes"
@@ -1020,6 +1025,13 @@ func (s *Server) coordinationTaskReview(w http.ResponseWriter, r *http.Request) 
 			verdict += ": " + req.Note
 		}
 		return taskNotice(r, a, t, taskWorkerSession(t), verdict+".")
+	}, func(_ string, t *store.Task) *store.Intent {
+		// Keep the reviewer's note in the worker's inbox. The creator
+		// only needs the outcome, and may already be the worker.
+		if t.State != "approved" || t.Review != "agent" || taskCreator(t) == taskWorkerSession(t) {
+			return nil
+		}
+		return taskNotice(r, a, t, taskCreator(t), "was approved by a person.")
 	})
 	if errors.Is(err, store.ErrTaskStaleAttempt) {
 		writeRedactedJSON(w, 409, map[string]any{"error": "stale_attempt", "current_attempt_id": tCurrentAttempt(s, r, scope, id)})
