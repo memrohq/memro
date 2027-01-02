@@ -282,6 +282,7 @@ export const normalizedCheckout = (value = "") => {
 };
 
 const ENDED = new Set(["finished", "stopped", "crashed"]);
+const agentState = (c) => statusOf(c).state || String(c.reason || c.intent || "").match(/^\w+/)?.[0];
 
 /** Sessions whose newest status says they ended. An ended session's status lease
  * outlives it (up to the 2 h TTL), and the active list can hold older copies of a
@@ -293,7 +294,7 @@ export function endedSessions(claims) {
     if (!String(c.resource || "").startsWith("agents/")) continue;
     const session = statusAgent(c).session;
     const at = Date.parse(c.heartbeat_at || "") || 0;
-    const state = statusOf(c).state || String(c.reason || c.intent || "").match(/^\w+/)?.[0];
+    const state = agentState(c);
     const prev = newest.get(session);
     if (!prev || at > prev.at || (at === prev.at && !ENDED.has(state))) newest.set(session, { at, state });
   }
@@ -329,6 +330,20 @@ export function supersededCheckouts(claims, now = Date.now()) {
     if (!live && checkout !== latest.get(session).checkout) stale.add(claim);
   }
   return stale;
+}
+
+// Worktree ownership and Git overlap warnings must agree on who is editing.
+// Resolve moves and session ends before discarding history, so dropping a
+// terminal report cannot bring an older working copy back to life.
+export function liveGitClaims(claims, now = Date.now()) {
+  const stale = supersededCheckouts(claims, now);
+  const current = claims.filter(c => !stale.has(c));
+  const ended = endedSessions(current);
+  return current.filter(c => {
+    if (c.released_at || (c.expires_at && !(Date.parse(c.expires_at) > now))) return false;
+    if (!String(c.resource || "").startsWith("agents/")) return !ended.has(c.session_id);
+    return !ENDED.has(agentState(c)) && !ended.has(c.session_id || statusOf(c).session_id);
+  });
 }
 
 // Where a file hold was taken: the last "[<checkout>]" tag of its reason, as
@@ -367,26 +382,22 @@ export function allowWorktree(dir, minutes = 10, now = Date.now()) {
  * it edited there (#358). */
 export function ownedWorktreeWrite({ command, cwd = process.cwd(), sessionId = "", claims = [], approved = false, allowed = new Set() }) {
   if (approved) return null;
-  const now = Date.now();
-  const stale = supersededCheckouts(claims, now);
-  const current = claims.filter(c => !stale.has(c));
-  const ended = endedSessions(current);
+  const current = liveGitClaims(claims);
   for (const target of gitWriteTargets(command, cwd)) {
     const root = gitTop(target.cwd);
     if (!root) continue;
     const here = normalizedCheckout(checkoutTag(root));
     if (allowed.has(here)) continue;
-    const editors = new Set(claims.filter((c) => !String(c.resource || "").startsWith("agents/") && c.session_id && !ended.has(c.session_id)
+    const editors = new Set(current.filter((c) => !String(c.resource || "").startsWith("agents/") && c.session_id
       && heldIn(c.reason) && normalizedCheckout(heldIn(c.reason)) === here).map((c) => c.session_id));
     // The writer holds files here and nobody else does: it is the one editing
     // this worktree, whoever else reports the folder. Holds never add an owner;
     // shared checkouts keep their finer per-file checks.
     if (editors.has(sessionId) && editors.size === 1) continue;
     for (const claim of current) {
-      if (!String(claim.resource || "").startsWith("agents/") || claim.released_at) continue;
-      if (claim.expires_at && !(Date.parse(claim.expires_at) > now)) continue;
+      if (!String(claim.resource || "").startsWith("agents/")) continue;
       const agent = statusAgent(claim);
-      if (!agent.session || agent.session === sessionId || !agent.checkout || ended.has(agent.session) || ENDED.has(statusOf(claim).state)) continue;
+      if (!agent.session || agent.session === sessionId || !agent.checkout) continue;
       if (normalizedCheckout(agent.checkout) === here) {
         return { owner: agent.session, branch: agent.branch || branchAt(target.cwd), operation: target.operation, checkout: agent.checkout, command: target.command };
       }

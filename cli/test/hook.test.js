@@ -1411,7 +1411,8 @@ test("push overlap warnings identify the other branch and changed paths", async 
   serve((route) => route === "/coordination/active" ? { claims: [other] } : { granted: true });
   const out = await handle({ ...bash("git push"), cwd: repo }, cfg);
   assert.ok(out.hookSpecificOutput.additionalContext.includes(`#74 codex:other123 on feat/pr-74-sandbox touches ${overlapPath}`));
-  assert.match(out.hookSpecificOutput.additionalContext, /rebase onto feat\/pr-74-sandbox before pushing/);
+  assert.match(out.hookSpecificOutput.additionalContext, /may touch separate functions/);
+  assert.match(out.hookSpecificOutput.additionalContext, /If your work depends on those changes, rebase onto feat\/pr-74-sandbox before pushing/);
   serve((route) => route === "/coordination/active" ? { claims: [other] } : { granted: true });
   const wrappedPush = await handle({ ...bash("env MEMRO_TEST=1 git push"), cwd: repo }, cfg);
   assert.ok(wrappedPush.hookSpecificOutput.additionalContext.includes(`#74 codex:other123 on feat/pr-74-sandbox touches ${overlapPath}`));
@@ -1479,6 +1480,27 @@ test("push overlap ignores ended agents and logs live holder state", async () =>
   serve((route) => route === "/coordination/active" ? { claims: [claim("finished")] } : { granted: true });
   const finished = await handle(push, cfg);
   assert.equal(finished?.hookSpecificOutput?.additionalContext, undefined);
+
+  const visit = claim("working");
+  visit.status.event_at_ms = 100;
+  const moved = { ...visit, status: { state: "working", checkout: "another@host", event_at_ms: 200 }, reason: "working [another@host]" };
+  const file = { resource, session_id: visit.session_id, reason: `editing [${otherCheckout}]`, lease_id: "live", expires_at: new Date(Date.now() + 60000).toISOString() };
+  const overlap = async (claims) => {
+    serve((route) => route === "/coordination/active" ? { claims } : { granted: true });
+    const result = await handle(push, cfg);
+    return result?.hookSpecificOutput?.additionalContext || "";
+  };
+  assert.equal(await overlap([visit, moved]), "", "a previous checkout is not active work");
+  assert.equal(await overlap([
+    { ...claim("finished"), heartbeat_at: new Date(100).toISOString() },
+    { ...moved, status: { ...moved.status, checkout: otherCheckout }, reason: `working [${otherCheckout}]`, heartbeat_at: new Date(200).toISOString() },
+  ]), "", "resuming does not revive a finished report's file list");
+  assert.equal(await overlap([
+    { ...file, released_at: new Date().toISOString() },
+    { ...file, expires_at: new Date(0).toISOString() },
+    { ...visit, expires_at: new Date(0).toISOString() },
+  ]), "", "stale file holds and reports cannot warn");
+  assert.match(await overlap([moved, visit, file]), /codex:other123.*touches memro\/a\.txt/, "a move does not release a file");
 
   serve((route) => route === "/coordination/active" ? { claims: [claim("working")] } : { granted: true });
   const live = await handle(push, cfg);
