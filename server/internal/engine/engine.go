@@ -319,6 +319,8 @@ func (e *Engine) Search(ctx context.Context, q domain.SearchQuery, tenantID uuid
 				preferProject(order, meta.own, selectionScores)
 			}
 		}
+		// The stable evidence pass keeps trusted sources ahead on tied scores.
+		preferImportance(order, selectionScores, meta.importance)
 		preferEvidence(order, selectionScores, trusted)
 		switch {
 		case q.MMRDiversity:
@@ -730,18 +732,19 @@ func abs32(v float32) float32 {
 type selectionMetadata struct {
 	own            []uuid.UUID
 	group, content map[uuid.UUID]string
+	importance     map[uuid.UUID]int
 }
 
 // Project ranking and diversification inspect the same bounded candidate
 // list. Only lexical diversity (MMR) needs the text of unselected memories.
 func (e *Engine) selectionMetadata(ctx context.Context, order []uuid.UUID, project string, groups, mmr bool) (selectionMetadata, error) {
 	var meta selectionMetadata
-	if len(order) == 0 || (!groups && (project == "" || len(order) == 1)) {
+	if len(order) == 0 || (!groups && len(order) == 1) {
 		return meta, nil
 	}
 	rows, err := e.rlspool.Query(ctx, `SELECT id, COALESCE(project_id=$2 AND $2<>'',false),
  CASE WHEN $3 THEN COALESCE(session_id::text,'f:' || file_id::text,'m:' || id::text) ELSE '' END,
- CASE WHEN $4 THEN content ELSE '' END
+ CASE WHEN $4 THEN content ELSE '' END, importance
  FROM memories WHERE id = ANY($1)`, order, project, groups, mmr)
 	if err != nil {
 		return meta, err
@@ -757,8 +760,15 @@ func (e *Engine) selectionMetadata(ctx context.Context, order []uuid.UUID, proje
 		var id uuid.UUID
 		var own bool
 		var group, text string
-		if err := rows.Scan(&id, &own, &group, &text); err != nil {
+		var importance int
+		if err := rows.Scan(&id, &own, &group, &text, &importance); err != nil {
 			return meta, err
+		}
+		if importance != 2 {
+			if meta.importance == nil {
+				meta.importance = make(map[uuid.UUID]int)
+			}
+			meta.importance[id] = importance - 2
 		}
 		if own {
 			meta.own = append(meta.own, id)
@@ -1253,7 +1263,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 	}
 	rows, err := e.rlspool.Query(ctx, `SELECT m.id, m.content, m.memory_type, m.created_at, m.asset_url, COALESCE(m.author_type,''), m.document_date,
 			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL, m.valid_from,m.valid_until,COALESCE(m.fact_status,''),
-			`+attributionColumns+`,COALESCE(m.saved_by,''),m.project_id IS NOT NULL
+			`+attributionColumns+`,COALESCE(m.saved_by,''),m.project_id IS NOT NULL,m.importance,m.importance_reason
 		FROM memories m LEFT JOIN memory_embeddings emb ON emb.memory_id = m.id AND emb.dims = $3 AND emb.model = $4
 		`+authorJoins+`
 		WHERE m.id = ANY($1)`, ids, qvec, len(vec), model)
@@ -1269,7 +1279,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		var docDate *time.Time
 		var evDate *time.Time
 		var sessID *uuid.UUID
-		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &r.Evidence, &docDate, &evDate, &sessID, &r.Similarity, &r.ValidFrom, &r.ValidUntil, &r.FactStatus, &r.Scope, &r.Author, &r.SavedBy, &r.ProjectScoped); err != nil {
+		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &r.Evidence, &docDate, &evDate, &sessID, &r.Similarity, &r.ValidFrom, &r.ValidUntil, &r.FactStatus, &r.Scope, &r.Author, &r.SavedBy, &r.ProjectScoped, &r.Importance, &r.ImportanceReason); err != nil {
 			return nil, err
 		}
 		r.Evidence = evidence(r.Evidence)

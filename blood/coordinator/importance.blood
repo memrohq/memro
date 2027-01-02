@@ -1,0 +1,33 @@
+// Copyright 2027 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+priv fn importance_of(note: Map<str,std.json.Value>) -> u64 {
+    let level = number(note,"importance")
+    if level >= 1 && level <= 3 { level } else { 2 }
+}
+
+// Only classify new writes. A legacy row keeps neutral priority.
+priv fn saved_importance(body: Map<str,std.json.Value>, text: str, kind: str) -> (u64,str) {
+    if body.contains("importance") { return (number(body,"importance"),"explicit") }
+    if !field(body,"replaces").is_empty() { return (3,"correction") }
+    if correction_pair(text) is .Some(_) { return (3,"correction") }
+    if kind == "profile" { return (3,"profile") }
+    let meta = body.get("metadata") ?? .Null
+    if field(body,"source") == ".memro/rules.md" || field(body,"saved_by") == ".memro/rules.md" ||
+       (meta.get("source") ?? .Null).as_str() == .Some(".memro/rules.md") { return (3,"project rule") }
+    let words = words_of(text)
+    let decision = false
+    let reason = false
+    let so = false
+    for w in words {
+        if w == "decision" || w == "decided" || w == "chose" || w == "chosen" || w == "adopted" || w == "selected" { decision = true }
+        if w == "because" || w == "reason" || (so && w == "that") { reason = true }
+        so = w == "so"
+    }
+    if decision && reason { return (3,"decision with reason") }
+    if decision { return (2,"decision") }
+    if kind == "episodic" { return (1,"event") }
+    (2,"fact or procedure")
+}

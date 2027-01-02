@@ -53,6 +53,9 @@ func ParseVisibility(s string) (Visibility, bool) {
 }
 
 type Memory struct {
+	Importance       int    `json:"importance,omitempty"`
+	ImportanceReason string `json:"importance_reason,omitempty"`
+
 	// Read-time attribution matches SearchResult. Personal memories omit email.
 	Scope   string `json:"scope,omitempty"`
 	Author  string `json:"author,omitempty"`
@@ -227,6 +230,9 @@ type ResultGraphInfo struct {
 }
 
 type SearchResult struct {
+	Importance       int    `json:"importance,omitempty"`
+	ImportanceReason string `json:"importance_reason,omitempty"`
+
 	// ProjectScoped is hydrated independently of personal/team visibility.
 	// Only explain requests include scope and literal term overlap on the wire.
 	ProjectScoped bool     `json:"-"`

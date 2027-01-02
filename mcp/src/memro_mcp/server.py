@@ -294,6 +294,7 @@ def _all_tools() -> list[Tool]:
                 "properties": {
                     "content": {"type": "string"},
                     "type": MEMORY_TYPE,
+                    "importance": {"type": "integer", "minimum": 1, "maximum": 3},
                     "visibility": {"type": "string", "enum": ["private", "shared", "public"], "default": "private"},
                     "event_date": {"type": "string", "description": "Known event time in RFC 3339 with timezone. Omit uncertain times."},
                     "session_id": {"type": "string"},
@@ -474,6 +475,7 @@ def _all_tools() -> list[Tool]:
                     "content": {"type": "string"},
                     "context_metadata": {"type": "object"},
                     "type": MEMORY_TYPE,
+                    "importance": {"type": "integer", "minimum": 1, "maximum": 3},
                     "event_date": {"type": "string"},
                     "session_id": {"type": "string"},
                 },
@@ -551,6 +553,23 @@ def _evidence_key(item: dict) -> tuple:
             item.get("saved_by"), item.get("author"))
 
 
+def _priority_order(items):
+    """Prefer important matches only within 10% of each band's first hit."""
+    def relevance(item):
+        return item["similarity"] if item.get("similarity") is not None else item.get("score", 0)
+
+    start = 0
+    while start < len(items):
+        end = start + 1
+        base = relevance(items[start])
+        while (end < len(items) and base > 0
+               and items[end].get("project_scope") == items[start].get("project_scope")
+               and base * 0.9 <= relevance(items[end]) <= base):
+            end += 1
+        yield from sorted(range(start, end), key=lambda i: items[i].get("importance", 2), reverse=True)
+        start = end
+
+
 def _select_evidence(groups, budget, rank=None, *, flat=False):
     """Select whole matches in rank order, with a bounded preference for new sessions."""
     matches, neighbors = [], []
@@ -572,6 +591,9 @@ def _select_evidence(groups, budget, rank=None, *, flat=False):
             sessions[pos] = (item if flat else group).get("session_id")
     if rank is not None:
         matches.sort(key=lambda pos: rank[groups[pos[0]]["items"][pos[1]]["memory_id"]])
+    elif flat:
+        order = _priority_order([groups[g]["items"][i] for g, i in matches])
+        matches = [matches[i] for i in order]
 
     def select(diversify):
         remaining = 4 * budget - (2 if flat else _json_bytes({"contexts": []}) + 1)
@@ -646,6 +668,11 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
     if name in ("remember", "remember_with_context"):
         supplied = args.get("context_metadata") if name == "remember_with_context" else None
         metadata = dict(supplied) if isinstance(supplied, dict) else {}
+        if "importance" in args:
+            level = args["importance"]
+            if type(level) is not int or not 1 <= level <= 3:
+                return CallToolResult(isError=True, content=[TextContent(type="text", text="importance must be 1, 2 or 3")])
+            metadata["importance"] = level
         window = str(args.get("holder_session") or session_id or "")
         conversation = args.get("session_id")
         # A bare tool name is shared across windows. Never join their histories.
@@ -700,14 +727,15 @@ def _run_tool(agent: Agent, session_id: str, name: str, args: dict) -> CallToolR
             kept = {r["memory_id"] for r in results}
             contexts = [c for c in contexts if any(i.get("matched") and i.get("memory_id") in kept for i in c.get("items", []))]
         if budget and context_mode and isinstance(response, dict):
-            rank = {r["memory_id"]: i for i, r in enumerate(results) if not r.get("is_superseded")}
+            live = [r for r in results if not r.get("is_superseded")]
+            rank = {live[j]["memory_id"]: i for i, j in enumerate(_priority_order(live))}
             payload = {"contexts": _fit_context_budget(contexts, budget, rank)}
             return _text(json.dumps(payload, separators=(",", ":"), default=str, ensure_ascii=False))
         # score only orders results (rank-based, high even for unrelated hits); similarity is the relevance (ADR 0033).
         items = [{"id": r["memory_id"], "content": r["content"], "type": r["memory_type"], "score": r["score"],
                   **({"similarity": r["similarity"]} if r.get("similarity") is not None else {}),
                   "created_at": r["created_at"],
-                  **{k: r[k] for k in ("saved_by", "session_id", "event_date") if r.get(k)},
+                  **{k: r[k] for k in ("saved_by", "session_id", "event_date", "importance", "project_scope") if r.get(k)},
                   **({"document_date": r["document_date"]} if r.get("document_date") and
                      r["document_date"] != r["created_at"] else {}),
                   **({"evidence": r["evidence"]} if r.get("evidence") else {}),

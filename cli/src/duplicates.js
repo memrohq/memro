@@ -6,7 +6,7 @@ import path from "node:path";
 import { memroHome } from "./home.js";
 import { acquireWriter, sqliteAvailable, visibleRecordsSQL } from "./light-store.js";
 
-const fields = new Set(["id","content","memory_type","project_id","saved_by","saved_via","created_at","session_id"]);
+const fields = new Set(["id","importance","importance_reason","content","memory_type","project_id","saved_by","saved_via","created_at","session_id"]);
 
 // Suggest only a complete keyword match. Keep order for short phrases and
 // retain repeated words and numbers. Confirmation is required even for exact text.
@@ -33,7 +33,7 @@ function pairs(rows, project) {
   }
   return candidates.flatMap(([group,older]) => {
     const newer = latest.get(group);
-    return newer === older ? [] : [{older,newer}];
+    return newer === older || older.importance === 3 ? [] : [{older,newer}];
   });
 }
 

@@ -40,7 +40,7 @@ import { startsTasks, TASK_CHECK_MS } from "./task-pickup.js";
 import { lightSearch } from "./light-search.js";
 import { portOccupiedExit } from "./coordinator-discovery.js";
 import { acquireWriter, lightDatabase, openLightStore, sqliteAvailable, sqliteMessage } from "./light-store.js";
-import { createSearch, embeddingQuery, relativeDay, opposingRule } from "./local-search.js";
+import { createSearch, savedImportance, embeddingQuery, relativeDay, opposingRule } from "./local-search.js";
 
 export const DEFAULT_PORT = 47817;
 const SYNC_EVERY_MS = 2000;
@@ -144,7 +144,7 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
     get supportsEmbeddings() { return true; },
     get workerRunning() { return semantic.running; },
     get indexed() { return semantic.indexed || 0; },
-    remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, saved_via, session_id, save_id }) {
+    remember({ content, memory_type: type = "semantic", project_id: project = "", saved_by, saved_via, session_id, save_id, importance, source, replaces, metadata }) {
       if (!refreshHistory()) return changed();
       const text = typeof content === "string" ? content.trim() : "";
       if (!text) return [400, "content is required"];
@@ -155,7 +155,8 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       }
       if (save_id && (typeof type !== "string" || !type || type.length > 40 ||
           typeof project !== "string" || project.length > 200)) return [400, { message: "Invalid save scope or type" }];
-      const item = { id: crypto.randomUUID(), ...(save_id && { save_id }),
+      if (importance !== undefined && ![1, 2, 3].includes(importance)) return [400, { message: "importance must be 1, 2 or 3" }];
+      const item = { ...savedImportance({ content: text, memory_type: type, saved_by, importance, source: source || metadata?.source, replaces }), id: crypto.randomUUID(), ...(save_id && { save_id }),
         ...((saved_via === "cli" || saved_via === "mcp") && { saved_via }),
         ...(typeof saved_by === "string" && { saved_by: saved_by.slice(0, 140) }),
         ...(typeof session_id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(session_id) && { session_id }),
@@ -166,7 +167,8 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
         if (uncertainSave) return [503, { message: "Restart the coordinator before retrying this save." }];
         const prior = receipts.get(save_id);
         if (prior) {
-          if (prior.content !== text || prior.project_id !== project || prior.memory_type !== type) {
+          if (prior.content !== text || prior.project_id !== project || prior.memory_type !== type ||
+              (importance !== undefined && importance !== (prior.importance ?? 2))) {
             return [409, { message: "save_id already used for a different note" }];
           }
           return [200, { id: prior.id, replayed: true, stored: items.length, limit: WARN_AT }];

@@ -50,6 +50,15 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	tokens := 0
+	if q.Has("token_budget") {
+		n, err := strconv.Atoi(q.Get("token_budget"))
+		if err != nil || n < 16 || n > 1000000 {
+			httpError(w, 400, "token_budget must be between 16 and 1000000")
+			return
+		}
+		tokens = n
+	}
 	query := q.Get("query")
 	if query == "" {
 		httpError(w, http.StatusBadRequest, "query cannot be empty")
@@ -178,16 +187,26 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		stages += ", "
 	}
 	w.Header().Set("Server-Timing", stages+fmt.Sprintf("search;dur=%.1f", float64(time.Since(searchStart).Microseconds())/1000))
+	// Work on a response copy. The cached shortlist is shared by requests
+	// with different budgets, and only returned IDs count as recalls.
+	page := *resp
+	if q.Get("explain") == "true" {
+		page.Results = engine.ExplainResults(query, resp.Results)
+	}
+	cut := false
+	if tokens > 0 {
+		page.Results, cut = engine.FitRecallBudget(page.Results, tokens)
+	}
 	metrics.SearchesTotal.Inc()
-	recordSearchOutcome(w, len(resp.Results))
+	recordSearchOutcome(w, len(page.Results))
 	s.audit(r, a, "memory.search", nil)
 	s.recordUsage(r, a, extension.MetricMemoriesSearched, 1)
 	s.recordUsage(r, a, extension.MetricQueries, 1)
 	s.recordUsage(r, a, extension.MetricQueryTokens, extension.EstimateTokens(query))
 	// Counts returned memory IDs only. Search text and prompt content are not
 	// retained, and the account coordination scope separates tenants/users.
-	recalled := make([]uuid.UUID, 0, len(resp.Results))
-	for _, result := range resp.Results {
+	recalled := make([]uuid.UUID, 0, len(page.Results))
+	for _, result := range page.Results {
 		if id, err := uuid.Parse(result.MemoryID); err == nil {
 			recalled = append(recalled, id)
 		}
@@ -199,10 +218,8 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		domain.SearchResponse
 		IndexPending     bool `json:"index_pending,omitempty"`
 		SupportsValidity bool `json:"supports_validity"`
-	}{*resp, pending, true}
-	if q.Get("explain") == "true" {
-		out.Results = engine.ExplainResults(query, resp.Results)
-	}
+		BudgetExceeded   bool `json:"budget_exceeded,omitempty"`
+	}{page, pending, true, cut}
 	out.LatencyMS = time.Since(start).Milliseconds()
 	writeJSON(w, http.StatusOK, out)
 }

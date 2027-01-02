@@ -17,6 +17,7 @@ test("upgrading an offline machine moves its memories once, keeping project and 
   const file = path.join(dir, "local-memory.json");
   const memories = Array.from({ length: 501 }, (_, i) => ({ id: `m${i}`, content: `fact ${i}`, memory_type: "semantic",
     project_id: i === 0 ? "" : "shop", created_at: "2026-12-25T10:00:00.000Z" }));
+  memories[1].importance = 3;
   fs.writeFileSync(file, JSON.stringify(memories));
   const calls = [];
   const killed = [];
@@ -28,9 +29,10 @@ test("upgrading an offline machine moves its memories once, keeping project and 
   assert.equal(moved, 501);
   assert.deepEqual(calls.map((c) => [c.api, c.route, c.opts.key, c.opts.json.memories.length]),
     [["https://api.test", "/memories/batch", "memro_sk_test", 500], ["https://api.test", "/memories/batch", "memro_sk_test", 1]]);
-  assert.deepEqual(calls[0].opts.json.memories[0], { content: "fact 0", memory_type: "semantic", scope: "global",
+  assert.deepEqual(calls[0].opts.json.memories[0], { content: "fact 0", memory_type: "semantic", importance: 2, scope: "global",
     document_date: "2026-12-25T10:00:00.000Z", metadata: { source: "offline" } });
   assert.equal(calls[0].opts.json.memories[1].project_id, "shop");
+  assert.equal(calls[0].opts.json.memories[1].importance, 3);
   assert.equal(fs.existsSync(file), false, "the local file is set aside so nothing is sent twice");
   assert.deepEqual(JSON.parse(fs.readFileSync(file + ".migrated", "utf8")), memories);
   assert.deepEqual(killed, [[4242, "SIGTERM"]], "the coordinator restarts to sync with the account");
