@@ -48,7 +48,8 @@ function fixture(t, version = older, beforeRemove) {
 
 function run(args) {
   return new Promise((resolve, reject) => {
-    execFile(process.execPath, args, { cwd: cli, env: { ...process.env }, timeout: 10000 }, (err, stdout) =>
+    const env = { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" };
+    execFile(process.execPath, args, { cwd: cli, env, timeout: 10000 }, (err, stdout) =>
       err ? reject(err) : resolve(stdout.trim()));
   });
 }

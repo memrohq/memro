@@ -7,6 +7,19 @@ and every release and package raises only the last number of its version (see RE
 
 ## [Unreleased]
 
+### `memro-cli` 0.1.25 and related changes
+
+Published to npm on 2027-01-02 from [`a784183b55`](https://github.com/memrohq/memro/commit/a784183b55a0131319a1cbd17fb2843102e7a496).
+
+- **Offline mode requires Node.js 22.13 or newer** with built-in `node:sqlite`. SQLite is now the only offline memory store. Account mode still supports Node.js 18 and newer. [#865](https://github.com/memrohq/memro/pull/865)
+- The Blood coordinator limits queued storage work and distinguishes a request that never started from a write whose outcome is unknown. [#864](https://github.com/memrohq/memro/pull/864)
+- The offline dashboard shows who holds each file. Opening it no longer triggers cleanup. [#872](https://github.com/memrohq/memro/pull/872)
+- Recall explanations show the evidence behind a match. Rule warnings identify the source line, and the board shows active file owners. [#875](https://github.com/memrohq/memro/pull/875)
+- A stale visit to another checkout no longer blocks its owner's Git writes after the visiting agent moves on. Live file claims still apply. [#876](https://github.com/memrohq/memro/pull/876)
+- Phone coordination, activity and replies use the selected team. [#871](https://github.com/memrohq/memro/pull/871)
+- When you opt in to sharing agent activity, agent details retain full replies for 24 hours. Hooks redact common credentials, and the board keeps a short summary. [#873](https://github.com/memrohq/memro/pull/873)
+- The assigning agent gets an inbox message when a worker starts a requested correction and another when a person approves the result. [#878](https://github.com/memrohq/memro/pull/878)
+
 ## [v0.1.16] - 2027-01-01
 
 This release includes `memro-cli` 0.1.24.
