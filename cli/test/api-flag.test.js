@@ -195,3 +195,28 @@ test("status --staging skips the connected machine's daemon and uses only the st
   await cli("status");
   assert.equal(fs.existsSync(marker), true);
 });
+
+test("signed-in status requires a Memro server entry, not a mention of its name (#72)", async (t) => {
+  const codex = path.join(home, "status-codex");
+  const claude = path.join(home, ".claude.json");
+  const prev = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codex;
+  t.after(() => {
+    if (prev === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prev;
+    fs.rmSync(claude, { force: true });
+  });
+  fs.mkdirSync(codex);
+  const toml = path.join(codex, "config.toml");
+  fs.writeFileSync(toml, "# [mcp_servers.memro]\n[mcp_servers.other]\ncommand = 'memro-example'\n");
+  fs.writeFileSync(claude, JSON.stringify({ mcpServers: { "memro-example": { url: SAVED.mcp_url } } }));
+  const before = await cli("status");
+  assert.equal(before.error, "");
+  assert.doesNotMatch(before.out, /^Tools: .*(?:Claude Code|Codex)/m);
+  fs.appendFileSync(toml, '\n[mcp_servers.memro]\nurl = "https://mcp.memro.co/mcp"\n');
+  fs.writeFileSync(claude, JSON.stringify({ mcpServers: { memro: { url: SAVED.mcp_url } } }));
+  const after = await cli("status");
+  assert.equal(after.error, "");
+  assert.match(after.out, /^Tools: .*Codex/m);
+  assert.match(after.out, /^Tools: .*Claude Code/m);
+});

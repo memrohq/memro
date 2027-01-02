@@ -1575,9 +1575,7 @@ async function status(opts) {
   const supported = CLIENTS.filter((c) => c.supportsScope(scope));
   const configured = supported.filter((c) => {
     try {
-      const targetFile = c.file(scope, cwd);
-      const text = fs.existsSync(targetFile) ? fs.readFileSync(targetFile, "utf8") : "";
-      return text.includes("memro");
+      return Boolean(readServer(c.file(scope, cwd)));
     } catch { return false; }
   });
   console.log(`Tools:  ${configured.map((c) => c.name).join(", ") || "none"}`);
