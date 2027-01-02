@@ -124,6 +124,41 @@ for (const [name,binary] of engines) test(name + " offline dashboard is scoped, 
   assert.equal(JSON.parse((await request(view,outside,query)).text).results.length,1);
 });
 
+for (const [name,binary] of engines) test(name + " graph is opt-in and cites only the project's visible notes", async t => {
+  const { port, token } = await start(t, binary);
+  const request = client(port);
+  const view = "/dashboard/view", query = "Checkout";
+  const content = "Claude Code implemented Checkout.\nCheckout depends on src/Pay.ts.\n" +
+    "Checkout might use Legacy\nCheckout assigned to Codex\nCheckout uses X and Y\n#92 affects Checkout.";
+  const put = async (project_id, text) => {
+    const response = await request("/memory", token, { project_id, content: text });
+    assert.equal(response.code, 200);
+    return JSON.parse(response.text).id;
+  };
+  const id = await put("shop", content);
+  await put("other", "Checkout uses PrivateCanary");
+  const {ticket} = JSON.parse((await request("/dashboard/ticket",token,{project_id:"shop"})).text);
+  const before = JSON.parse((await request(view,ticket,{query})).text);
+  assert.equal(before.results.length, 1);
+  assert.equal(before.results[0].links, undefined);
+  assert.equal((await request(view,ticket,{graph_query:query, context_query:query})).code, 400);
+  assert.equal((await request(view,token,{graph_query:query})).code, 401);
+  const response = await request(view,ticket,{graph_query:query});
+  assert.equal(response.code, 200);
+  assert.doesNotMatch(response.text,/PrivateCanary/);
+  const page = JSON.parse(response.text);
+  assert.equal(page.results.length, 1);
+  assert.equal(page.results[0].id, id);
+  assert.deepEqual(page.results[0].links, [
+    {from:"Checkout", relation:"implemented_by", to:"Claude Code", line:"1"},
+    {from:"Checkout", relation:"depends_on", to:"src/Pay.ts", line:"2"},
+    {from:"Checkout", relation:"assigned_to", to:"Codex", line:"4"},
+    {from:"#92", relation:"affects", to:"Checkout", line:"6"},
+  ]);
+  assert.deepEqual(page.claims, []);
+  assert.deepEqual(JSON.parse((await request(view,ticket,{query})).text).results, before.results);
+});
+
 for (const [name,binary] of engines) test(name + " board previews only context full MCP would send", async t => {
   const { port, token } = await start(t, binary);
   const request = client(port);
@@ -211,6 +246,10 @@ test("terminal explanations use actual matching terms and don't change ordinary 
   assert.match(await run("recall", "--why", "checkout"), /matched checkout.*similarity.*score/);
   assert.match(await run("recall", "--why", "--token-budget", "16", "checkout"), /1 omitted/);
   assert.doesNotMatch(await run("recall", "checkout"), /matched checkout/);
+  await request("/memory", token, { content: "Cart depends on Billing." });
+  assert.match(await run("recall", "--graph", "Cart"), /Cart → depends_on → Billing · memory .+ · line 1/);
+  assert.doesNotMatch(await run("recall", "Cart"), /depends_on/);
+  assert.doesNotMatch(await run("recall", "--graph", "--token-budget", "16", "Cart"), /depends_on/);
   const link = await run("board", "--web");
   assert.ok(link.includes("http://127.0.0.1:" + port + "/dashboard#"));
   assert.ok(!link.includes(token));

@@ -3,6 +3,7 @@
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { codingLinks } from "./coding-graph.js";
 
 function shell() {
   // The script and stylesheet are fixed at build time. No note, session,
@@ -65,14 +66,14 @@ export function dashboard({ token, machine, memory, boardClaims, now = Date.now 
     if (req.url !== "/dashboard/view") return send(404, "Not found");
     const scope = tickets.get(authorization);
     if (!scope) return send(401, "Expired or invalid link");
-    const input = await readField(req, ["query", "context_query"], 500);
+    const input = await readField(req, ["query", "context_query", "graph_query"], 500);
     if (!input) return send(400, "Expected query");
     if (input.context_query !== undefined) {
       const [, { context }] = memory.context({ project_id: scope.project, query: input.context_query.trim() }, true);
       if (scope.until <= now() || !tickets.has(authorization)) return send(401, "Expired link");
       return send(200, { machine_id: machine, claims: boardClaims(), results: [], context });
     }
-    const { query } = input;
+    const query = input.graph_query ?? input.query;
     const [status, found] = await memory.search({ project_id: scope.project || randomUUID(),
       query: query.trim(), limit: "10", recent: !query.trim(), explain: "true" });
     if (status !== 200) return send(status, "Search unavailable");
@@ -80,6 +81,9 @@ export function dashboard({ token, machine, memory, boardClaims, now = Date.now 
     const results = found.results.filter(m => !m.project_id || m.project_id === scope.project)
       .map(({ id, content, project_id, saved_by, created_at, similarity, score, matched = [] }) =>
         ({ id, content, project_id, saved_by, created_at, similarity, score, matched }));
+    if (input.graph_query !== undefined) {
+      for (const note of results) note.links = codingLinks(note.content);
+    }
     return send(200, { machine_id: machine, claims: boardClaims(), results, search_mode: found.search_mode || "keyword" });
   };
 }

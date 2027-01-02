@@ -24,6 +24,13 @@ li:last-child{padding-bottom:0}.detail{margin-top:5px;overflow-wrap:anywhere}
 li p{white-space:pre-wrap}.owner{color:#4532b2;font-weight:600}.file{font:550 14px/1.6 ui-monospace,monospace}
 #machine{overflow-wrap:anywhere}#status{margin-top:16px}#status[role=alert]{color:#a21b3b}
 @media(max-width:760px){.grid{grid-template-columns:minmax(0,1fr)}main,nav{padding-inline:14px}section{padding:16px}main{padding-top:21px}.flex{flex-wrap:wrap}input{font-size:16px}}
+.links{display:flex;gap:7px;flex-wrap:wrap;align-items:center;margin:6px 0 12px}
+.links button{background:#f3f1ff;color:#4532b2;font:600 13px/1.45 ui-monospace,monospace;
+  padding:6px 9px;border-color:#ded8ff;overflow-wrap:anywhere;max-width:100%;text-align:left}
+.links button[aria-pressed=true]{color:white;background:#5746d5}
+.links span{font-size:13px;color:#54596d}
+.links button:hover{border-color:#5746d5}details summary{cursor:pointer;color:#4532b2;font-size:14px}
+details p{padding-left:12px;border-left:2px solid #ded8ff;font-size:14px;margin:8px 0}
 </style>
 </head>
 <body>
@@ -37,6 +44,7 @@ li p{white-space:pre-wrap}.owner{color:#4532b2;font-weight:600}.file{font:550 14
 <section><h2>Memories</h2><p class="detail">Current project and global notes</p>
 <form id="search"><input type="search" id="query" aria-label="Search memories" placeholder="Search memories" maxlength="500" autocomplete="off" spellcheck="false"><button>Search</button></form>
 <p class="detail"><label><input type="checkbox" id="preview"> Preview optional MCP context</label></p>
+<p class="detail"><label><input type="checkbox" id="graph"> Explore connections in these notes</label></p>
 <p id="explanation" class="detail"></p>
 <ul id="results"></ul>
 </section>
@@ -58,6 +66,42 @@ li p{white-space:pre-wrap}.owner{color:#4532b2;font-weight:600}.file{font:550 14
     const el = document.createElement("li");
     el.append(...lines);
     return el;
+  }
+  // Endpoint identity includes project scope. A global name never joins
+  // a project name, and source notes stay attached to their own claims.
+  function renderGraph(notes, focus) {
+    const list = get("results");
+    list.replaceChildren();
+    const key = (note, name) => JSON.stringify([note.project_id || "", name]);
+    const edges = notes.flatMap(note => (note.links || []).map(link => ({note,link})));
+    const shown = edges.filter(({note, link}) => !focus || [link.from,link.to].some(name => key(note,name) === focus));
+    get("explanation").textContent = edges.length ?
+      shown.length + " of " + edges.length + " recorded links · Select a name to filter, or select it again to reset. Live claims are shown separately." :
+      "No explicit links in these results. Try a note like “checkout.ts depends on billing.ts.”";
+    for (const {note, link} of shown) {
+      const path = document.createElement("div");
+      path.className = "links";
+      function node(name) {
+        const button = document.createElement("button");
+        const id = key(note,name);
+        button.textContent = name;
+        button.setAttribute("aria-pressed", String(id === focus));
+        button.onclick = () => {
+          renderGraph(notes,id === focus ? null : id);
+          (list.querySelector("button[aria-pressed=true]") || list.querySelector("button"))?.focus();
+        };
+        return button;
+      }
+      const verb = document.createElement("span");
+      verb.textContent = "→ " + link.relation.replaceAll("_"," ") + " →";
+      path.append(node(link.from), verb, node(link.to));
+      const evidence = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = [note.project_id ? "Project" : "Global", note.saved_by, note.created_at?.slice(0,10),
+        "Source · line " + link.line].filter(Boolean).join(" · ");
+      evidence.append(summary, line(note.content), line("Memory " + note.id, "detail"));
+      list.append(item(path, evidence));
+    }
   }
   function render(data, query, preview) {
     get("machine").textContent = "Machine · " + data.machine_id;
@@ -95,6 +139,7 @@ li p{white-space:pre-wrap}.owner{color:#4532b2;font-weight:600}.file{font:550 14
       if (!page.results.length) get("results").append(item(line("No optional context selected.", "detail")));
       return;
     }
+    if (get("graph").checked) return renderGraph(data.results, null);
     get("results").replaceChildren(...data.results.map(note => {
       const scope = note.project_id ? "Project" : "Global";
       const origin = [scope, note.saved_by, note.created_at?.slice(0,10)].filter(Boolean).join(" · ");
@@ -123,7 +168,7 @@ li p{white-space:pre-wrap}.owner{color:#4532b2;font-weight:600}.file{font:550 14
     try {
       const res = await fetch("/dashboard/view", { method:"POST", credentials:"omit", redirect:"error",
         headers:{ Authorization:"Bearer " + ticket, "Content-Type":"application/json" },
-        body:JSON.stringify(preview ? {context_query:query} : {query}), signal:AbortSignal.timeout(6000) });
+        body:JSON.stringify(preview ? {context_query:query} : get("graph").checked ? {graph_query:query} : {query}), signal:AbortSignal.timeout(6000) });
       if (!res.ok) throw Error();
       const data = await res.json();
       if (current !== sequence) return;
@@ -136,7 +181,8 @@ li p{white-space:pre-wrap}.owner{color:#4532b2;font-weight:600}.file{font:550 14
     }
   }
   get("search").onsubmit = event => { event.preventDefault(); refresh(); };
-  get("preview").onchange = refresh;
+  get("preview").onchange = () => { get("graph").checked = false; refresh(); };
+  get("graph").onchange = () => { get("preview").checked = false; refresh(); };
   get("refresh").onclick = refresh;
   window.addEventListener("pagehide", () => { sequence++; clear("Reopen the board from the terminal."); });
   refresh();

@@ -186,6 +186,32 @@ the checkout and its Git metadata. Older notes saved without any project
 remain global because they contain no reliable record of their original
 repo. Save a project-specific copy from inside its repository if needed.
 
+### Inspect connections in recall
+
+Run `memro recall --graph Checkout` to show relationships and source lines
+in the returned notes. With `memro board --web`, choose **Explore connections
+in these notes**. Select a name to filter its links within that project or
+global scope. Open the source to check the wording.
+
+For example, save these as separate lines in a note.
+
+```text
+Claude Code implemented Checkout.
+Checkout depends on src/billing.ts.
+Checkout tested by tests/checkout.ts.
+```
+
+The parser accepts a single explicit statement per line with a simple name,
+path or issue number at each end. It recognizes uses, depends on, implements,
+implemented by, implemented, replaces, contradicts, decided by, decided to use,
+assigned to, tested by and affects. It skips fenced notes and ambiguous prose.
+It examines the first 64 lines and returns at most eight links per note.
+These are recorded statements. Check the live board for current ownership.
+No extra model or database is required. Normal ranking and hook behavior stay
+unchanged.
+
+### Sources and history
+
 To check where an answer came from, run `memro recall --sources "topic"`.
 Add `--ids` to see memory IDs alongside the available writer and session
 labels. For team results, the server may also return the author. A writer
