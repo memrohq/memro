@@ -25,7 +25,7 @@ import { allowWorktree as coordinationAllowWorktree, rangeOverlaps, rangesBetwee
 import { conversationID } from "./conversation-id.js";
 import { features, setupReview } from "./setup-review.js";
 import { BACK, pick, pickOne, promptText } from "./picker.js";
-import { boardVersion, claimMachine, renderAgents, renderConflicts, renderMachines, renderQueue, terminalLabel } from "./board.js";
+import { boardVersion, claimMachine, openAgentPRs, renderAgents, renderConflicts, renderMachines, renderQueue, terminalLabel } from "./board.js";
 import { codexTrusts, diagnose, hookHealth, localTimeline, keyScope, probeBoard, readServer } from "./doctor.js";
 import { offlineBlock, installInstructions, uninstallInstructions } from "./instructions.js";
 import * as ui from "./ui.js";
@@ -87,7 +87,7 @@ Usage
   memro agent inspect <id>   Session state, current task and file claims
   memro agent wait <id> --until blocked|idle|working|completed|failed|stopped|disconnected
   memro events --watch       Live runtime transitions as JSON lines
-  npx memro-cli agents       Show tasks, branches, files and results by machine
+  npx memro-cli agents [--full]  Show active work by machine. Add --full for all files and results.
   npx memro-cli conflicts    Show predicted overlaps by agent pair, file and line
   npx memro-cli login         Sign in as yourself (an emailed code), to approve, deny
                              and review from the CLI; reuses the desktop app's sign-in
@@ -194,7 +194,7 @@ Usage
   npx memro-cli task assign <id> <assignee> [--machine <name>]
   npx memro-cli task check "<title>" --paths a,b [--repo <repo>] [--brief <text>]
   npx memro-cli task suggest <id>   Show idle handoff candidates without assigning work
-  npx memro-cli task list [--repo <repo>] [--state <state>] [--assignee <id>] [--count]
+  npx memro-cli task list [--repo <repo>] [--state <state>] [--assignee <id>] [--count] [--all]
                              Show task totals by state. Use --count to omit details.
   npx memro-cli task show|answer|approve|changes <id> [text]
   npx memro-cli task graph [--repo <repo>]
@@ -254,6 +254,8 @@ export function parseArgs(argv) {
     if (a === "--" && opts.command === "run") {
       opts.passthrough = argv.slice(i + 1); // the agent's own flags
       break;
+    } else if (a === "--full" && opts.command === "agents") {
+      opts.full = true;
     } else if (a === "--embeddings" && opts.command === "local") {
       opts.embeddings = argv[++i];
       if (!opts.embeddings || !["keywords", "local", "ollama", "openai", "voyage"].includes(opts.embeddings)) {
@@ -399,7 +401,7 @@ export function parseArgs(argv) {
   return opts;
 }
 
-export function taskListText(result, countOnly = false) {
+export function taskListText(result, countOnly = false, all = false) {
   const tasks = Array.isArray(result) ? result : result?.tasks || result?.items;
   if (!Array.isArray(tasks)) return null;
   const states = new Map();
@@ -409,13 +411,18 @@ export function taskListText(result, countOnly = false) {
   const summary = [`${tasks.length} task${tasks.length === 1 ? "" : "s"}`,
     ...Array.from(states, ([state, n]) => `${n} ${state}`)].join(" · ");
   if (countOnly || !tasks.length) return summary;
-  return summary + "\n" + tasks.map((task) => [
-    `${task.title || "Untitled task"}${task.id ? ` (${task.id})` : ""}`,
-    `  Paths: ${task.paths?.length ? task.paths.join(", ") : "none"}`,
-    `  Assignee: ${task.assignee || "unassigned"}`,
-    `  Machine: ${task.machine || "unassigned"}`,
+  const finished = task => ["completed", "cancelled"].includes(task.state);
+  const rank = task => ["running", "claimed", "landing"].includes(task.state) ? 0
+    : finished(task) ? 3 : ["ready", "queued"].includes(task.state) ? 2 : 1;
+  const visible = tasks.filter(task => all || !finished(task)).sort((a, b) => rank(a) - rank(b));
+  if (!visible.length) return summary;
+  return summary + "\n" + visible.map((task) => [
+    `${task.state ? "[" + task.state + "] " : ""}${task.title || "Untitled task"}${task.id ? ` (${task.id})` : ""}`,
+    task.paths?.length && `  Paths: ${task.paths.join(", ")}`,
+    task.assignee && `  Assignee: ${task.assignee}`,
+    task.machine && `  Machine: ${task.machine}`,
     ...(task.state === "needs_attention" && /^tsk_[a-zA-Z0-9]+$/.test(task.id) ? [`  Needs attention. Inspect with memro task recover ${task.id}`] : []),
-  ].join("\n")).join("\n");
+  ].filter(Boolean).join("\n")).join("\n");
 }
 
 export async function taskOverlapCommand(argv, { api, key, cwd = process.cwd(), session = "", fetchImpl = fetch, out = console.log, prState = githubPRState } = {}) {
@@ -1633,7 +1640,13 @@ export function agentRows(claims, local = readState, now = Date.now()) {
       continue;
     }
     const stamp = Date.parse(c.heartbeat_at || c.created_at) || 0;
-    if (item.status && stamp < item.stamp) continue;
+    // A sync can refresh the primary checkout's lease after a worktree
+    // edit. Compare the session's own event clock on the same machine.
+    const prev = item.status?.status;
+    const event = c.status?.event_at_ms;
+    const comparable = prev?.machine && prev.machine === c.status?.machine &&
+      Number.isSafeInteger(event) && Number.isSafeInteger(prev.event_at_ms) && event !== prev.event_at_ms;
+    if (comparable ? event < prev.event_at_ms : item.status && stamp < item.stamp) continue;
     item.status = { ...c, status: currentStatus(c.status), reason: c.reason || c.intent || c.status?.state || "unknown" };
     item.stamp = stamp;
   }
@@ -1696,7 +1709,28 @@ async function webBoard() {
   console.log(target.url + "/dashboard#" + data.ticket);
 }
 
-/** Use one account snapshot and the same session reconciliation for the board views. */
+function githubBoardQuery(query) {
+  return new Promise(resolve => {
+    execFile("gh", ["api", "graphql", "--hostname", "github.com", "-f", "query=" + query],
+      { timeout: 1500, maxBuffer: 64 * 1024, env: { ...process.env, GH_PROMPT_DISABLED: "1" } }, (_, out) => {
+        try { resolve(JSON.parse(out).data); } catch { resolve(null); }
+      });
+  });
+}
+
+// An idle tool can still have a running assignment. Check once for the
+// whole board and match the exact assigned session, never a tool name.
+async function runningAssignments(rows, api, key) {
+  if (![...rows.values()].some(row => row.status?.status?.state === "idle")) return;
+  const res = await request(api, "/coordination/tasks?state=running", { key, signal: AbortSignal.timeout(1500) }).catch(() => null);
+  if (!res?.ok || !Array.isArray(res.data?.tasks)) return;
+  for (const task of res.data.tasks) {
+    const row = rows.get(task?.assignee);
+    if (row?.status?.status?.state === "idle" && task.state === "running") row.runningTask = task.title;
+  }
+}
+
+/** Use the same session reconciliation for the board views. */
 async function agents(opts) {
   const { api, key } = account(opts);
   const res = await request(api, "/coordination/active", { key });
@@ -1722,7 +1756,11 @@ async function agents(opts) {
   }
   const rows = agentRows(claims, readState, now);
   if (conflicts) return console.log(renderConflicts(rows));
-  console.log(machines ? renderMachines(rows, now, await boardVersion()) : renderAgents(rows, now));
+  if (machines) return console.log(renderMachines(rows, now, await boardVersion()));
+  const [openPRs] = opts.full || offline() ? [] : await Promise.all([
+    openAgentPRs(rows, githubBoardQuery), runningAssignments(rows, api, key),
+  ]);
+  console.log(renderAgents(rows, now, { full: opts.full, openPRs }));
 }
 
 /** Free a file whatever session holds it. For the person: an agent told a file
@@ -3010,13 +3048,15 @@ async function runCommand(opts) {
           console.log(typeof value === "string" ? value : JSON.stringify(value, null, 2));
         } });
       }
-      const countOnly = opts.args[0] === "list" && opts.args.includes("--count");
-      const args = countOnly ? opts.args.filter(arg => arg !== "--count") : opts.args;
+      const listingTasks = opts.args[0] === "list";
+      const countOnly = listingTasks && opts.args.includes("--count");
+      const all = listingTasks && (opts.args.includes("--all") || opts.args.includes("--state"));
+      const args = listingTasks ? opts.args.filter(arg => arg !== "--count" && arg !== "--all") : opts.args;
       return taskCommand(args, { api, key,
         onAssigned: task => wakeAssigned(task, { lookup: to => agentStatus(api, key, to) }),
         humanToken: personToken(api), session, project: projectOf(process.cwd()), out: (value) => {
         if (opts.args[0] === "queue" && value?.verification === "incomplete") process.exitCode = 1;
-        const formatted = opts.args[0] === "list" ? taskListText(value, countOnly) : null;
+        const formatted = listingTasks ? taskListText(value, countOnly, all) : null;
         console.log(formatted || JSON.stringify(value, null, 2));
       } });
     }

@@ -5,6 +5,7 @@ namespace coordinator
 
 priv struct TerminalBoard {
     machine: str = "",
+    full: bool = false,
     tab: u64 = 0, offset: u64 = 0, online: bool = false,
     mode: str = "", draft: str = "", filter: str = "", notice: str = "",
     names: Vec<str> = [], agents: Vec<str> = [], chat: Vec<str> = [], feed: Vec<str> = [],
@@ -33,6 +34,9 @@ priv fn observe(mut b: TerminalBoard, reply: std.json.Value, session: str, now: 
     let next: Map<str,str> = Map.new()
     let waiting: Vec<str> = []
     let others: Vec<str> = []
+    let counts: Map<str,u64> = Map.new()
+    let previews: Map<str,str> = Map.new()
+    let first: Map<str,str> = Map.new()
     b.names = []
     b.files = Map.new()
     b.owners = Map.new()
@@ -53,9 +57,15 @@ priv fn observe(mut b: TerminalBoard, reply: std.json.Value, session: str, now: 
             let line = "$name  $state  ${note_field(status,"tool")}  ${note_field(status,"machine")}  ${note_field(status,"repo")}  ${note_field(status,"branch")}"
             let card = "$line  $age"
             let detail = if task.is_empty() { note_field(row,"reason") } else { task }
-            if !detail.is_empty() { card.push("\n  $detail") }
+            let idle = !b.full && (state == "idle" || state == "done") && !task.is_empty() && note_field(status,"task_state") != "running" && note_field(status,"waiting_reason").is_empty()
+            if idle { card.push(" · last task done") }
+            else if !detail.is_empty() {
+                if b.full { card.push("\n  $detail") }
+                else if has_secret(detail) { card.push("\n  [redacted]") }
+                else { card.push("\n  ${clipped(label(detail),98)}") }
+            }
             let step = note_field(status,"now")
-            if !step.is_empty() { card.push("\n  Last step  $step") }
+            if !step.is_empty() && !idle && (b.full || !step.starts_with("PR ")) { card.push("\n  Last step  $step") }
             let reason = note_field(status,"waiting_reason")
             if !reason.is_empty() { card.push("\n  Waiting  $reason") }
             let warning = note_field(status,"git_error")
@@ -69,12 +79,32 @@ priv fn observe(mut b: TerminalBoard, reply: std.json.Value, session: str, now: 
             let line = "$name holds $path"
             let until = note_field(row,"expires_at")
             let expiry = if until.is_empty() { "unknown" } else { until }
-            others.push("$line  $age\n  ${b.machine}  ·  expires $expiry")
+            // Keep every lease in the release index, even when its preview
+            // is collapsed. A path filter restores the individual rows.
+            let count = (counts.get(name) ?? 0)+1
+            counts.insert(name.clone(),count)
+            if b.full || !b.filter.is_empty() {
+                others.push("$line  $age\n  ${b.machine}  ·  expires $expiry")
+            } else if count <= 3 {
+                let preview = previews.get(name) ?? ""
+                if !preview.is_empty() { preview.push(", ") }
+                preview.push(if has_secret(path) { "[redacted]" } else { clipped(label(path),20) })
+                previews.insert(name.clone(),preview)
+                if count == 1 { first.insert(name.clone(),"$line  $age\n  ${b.machine}  ·  expires $expiry") }
+            }
             if !lease.is_empty() { b.files.insert(path,lease.clone()); b.owners.insert(lease.clone(),name) }
             next.insert("lease:$lease",line)
         }
     }
     for card in others { waiting.push(card.clone()) }
+    for name in b.names {
+        let count = counts.get(name) ?? 0
+        if count == 1 && first.contains(name) { waiting.push(first.get(name) ?? "") }
+        else if count > 1 && previews.contains(name) {
+            let more = if count > 3 { " +${count-3} more" } else { "" }
+            waiting.push("$name holds ${std.num.min(count,3u64)} files: ${previews.get(name) ?? ""}$more")
+        }
+    }
     b.agents = move waiting
     let intents = reply.get("intents") ?? .Null
     for i in 0..intents.len() {
@@ -269,6 +299,19 @@ priv fn terminal_board() -> u8 needs { LocalClient, std.sys.Fs, std.sys.Env, std
         terminal.compact_input(mut input,mut buf)
     }
     0
+}
+
+test "terminal board collapses holds without losing the last lease or reviving idle prompts" {
+    let claims = std.json.Value.parse("{\"claims\":[{\"session_id\":\"bob\",\"resource\":\"agents/bob\",\"status\":{\"state\":\"idle\",\"task\":\"past task\"}},{\"session_id\":\"bob\",\"resource\":\"a\"},{\"session_id\":\"bob\",\"resource\":\"b\"},{\"session_id\":\"bob\",\"resource\":\"c\"},{\"session_id\":\"bob\",\"resource\":\"d\",\"lease_id\":\"last\"}]}") ?? .Null
+    let b = TerminalBoard {}
+    assert observe(mut b,claims,"alice",0)
+    assert b.agents.len() == 2
+    assert b.agents[0].contains("last task done") && !b.agents[0].contains("past task")
+    assert b.agents[1] == "bob holds 3 files: a, b, c +1 more"
+    assert (b.files.get("d") ?? "") == "last"
+    b.full = true
+    assert observe(mut b,claims,"alice",0)
+    assert b.agents.len() == 5 && b.agents[0].contains("past task")
 }
 
 test "terminal board renders all tabs, filters, completes and pins release to the displayed lease" {

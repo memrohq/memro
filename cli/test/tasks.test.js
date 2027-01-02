@@ -490,6 +490,25 @@ test("task add rejects empty or outside paths before sending a ticket", async ()
   }
 });
 
+test("task list orders active work, omits empty fields and counts hidden history", () => {
+  const tasks = [
+    { state: "completed", title: "Shipped" }, { state: "ready", title: "Pick up", paths: [] },
+    { state: "blocked", title: "Blocked", machine: "laptop" }, { state: "cancelled", title: "Duplicate" },
+    { state: "running", title: "Working", id: "tsk_1", assignee: "codex:a" },
+    { state: "waiting_for_input", title: "Waiting", paths: ["app/main.js"] },
+  ];
+  const active = [
+    "6 tasks · 1 completed · 1 ready · 1 blocked · 1 cancelled · 1 running · 1 waiting_for_input",
+    "[running] Working (tsk_1)", "  Assignee: codex:a",
+    "[blocked] Blocked", "  Machine: laptop",
+    "[waiting_for_input] Waiting", "  Paths: app/main.js", "[ready] Pick up",
+  ].join("\n");
+  assert.equal(taskListText(tasks), active);
+  assert.equal(taskListText(tasks, false, true), active + "\n[completed] Shipped\n[cancelled] Duplicate");
+  assert.equal(taskListText([tasks[0]]), "1 task · 1 completed");
+  assert.equal(tasks[0].title, "Shipped");
+});
+
 test("task list counts matching tasks by state, including finished work", () => {
   const tasks = [{ state: "ready" }, { state: "completed" }, { state: "ready" }];
   assert.match(taskListText({ items: tasks }), /^3 tasks · 2 ready · 1 completed\n/);
@@ -516,4 +535,10 @@ test("task list --count keeps the filters and omits individual task details", as
   assert.equal(request.mock.callCount(), 1);
   assert.equal(String(request.mock.calls[0].arguments[0]), "https://memro.test/coordination/tasks?repo=shop&state=ready");
   assert.deepEqual(lines, ["1 task · 1 ready"]);
+  request.mock.mockImplementation(async () => Response.json({ tasks: [{ title: "Done", state: "completed" }] }));
+  await main(["task", "list", "--all", "--repo", "shop"]);
+  assert.equal(String(request.mock.calls[1].arguments[0]), "https://memro.test/coordination/tasks?repo=shop");
+  assert.equal(lines[1], "1 task · 1 completed\n[completed] Done");
+  await main(["task", "list", "--state", "completed"]);
+  assert.equal(lines[2], lines[1]);
 });

@@ -134,7 +134,7 @@ priv fn board_response(dir: str, machine: str, now: u64, hits: Vec<Map<str,std.j
     http.Response.json(200,out)
 }
 
-priv fn board_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, LocalClient } fails { std.sys.IoError } {
+priv fn board_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, LocalClient } fails { std.sys.IoError } {
     let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
     if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) || std.sys.Env.var_non_empty("MEMRO_API_URL") is .Some(_) { return 2 }
     let server = endpoint(home) ?? return 1
@@ -142,6 +142,13 @@ priv fn board_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     if args[0] == "recall" { return recall_why(server,project,args)? }
     if args.len() != 2 { return 2 }
     if args[1] == "--why" { return board_why(server)? }
+    if args[1] == "--full" {
+        let info = LocalClient.exchange(server,"/coordination/status","")
+        let b = TerminalBoard { full: true, machine: note_field(info,"machine_id") }
+        if !observe(mut b,LocalClient.exchange(server,"/coordination/active",""),"",std.time.wall_ns()) { return 1 }
+        for line in board_lines(b) { std.sys.Stdio.write_out("$line\n")? }
+        return 0
+    }
     if args[1] != "--web" { return 2 }
     let body: Map<str,str> = Map.new()
     body.insert("project_id",project)

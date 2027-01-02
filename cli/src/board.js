@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import { stripVTControlCharacters } from "node:util";
 import os from "node:os";
+import { c, columns, fit, visibleLength } from "./ui.js";
 import { TOOLS, redactTask, untagged, whereOf, machineOf } from "./hook.js";
 
 const platforms = { win32: "Windows", windows: "Windows", mac: "macOS", darwin: "macOS", macos: "macOS", linux: "Linux" };
@@ -56,17 +57,18 @@ export function claimMachine(claim) {
     (/^(?:[a-z]:[\\/]|[\\/])/i.test(checkout) && checkout.match(/@([^@]+)$/)?.[1]) || text(claim.machine);
 }
 
-function symbolSummary(status) {
+function symbolSummary(status, full) {
   const { changed_symbols: changed, used_symbols: used } = status;
   if (!Array.isArray(changed) || !Array.isArray(used)) return "";
   const contracts = changed.filter(item => item?.contract_changed === true).length;
   const dropped = [status.changed_symbols_dropped, status.used_symbols_dropped]
     .reduce((n, value) => n + (Number.isSafeInteger(value) && value > 0 ? value : 0), 0);
+  if (!full && !changed.length && !used.length && !dropped) return "";
   return changed.length + " changed (" + contracts + " contract), " + used.length + " used" +
     (dropped ? " (" + dropped + " omitted)" : "");
 }
 
-function describe(session, { status: claim, files, holdHost }) {
+function describe(session, { status: claim, files, holdHost, runningTask }) {
   const status = claim?.status || {};
   const reason = text(claim?.reason);
   const local = !claim?.resource && reason.endsWith(" (local hook)");
@@ -87,9 +89,9 @@ function describe(session, { status: claim, files, holdHost }) {
     workspace: ["herdr", "orca", "t3"].includes(status.workspace?.kind) ? status.workspace.kind : "",
     verified: status.workspace?.verified === true,
     host, platform, hook: text(status.hook), at: date(claim?.heartbeat_at || claim?.created_at),
-    task: text(status.task) || oldTask, repo: text(status.repo) || label.split(" — ")[0].split(" · ")[1],
+    task: text(status.task) || oldTask, runningTask: text(runningTask), repo: text(status.repo) || label.split(" — ")[0].split(" · ")[1],
     branch: text(status.branch) || text(decode(tags.match(/\[memro-branch:([^\]]*)\]/)?.[1] || "")),
-    changed: unique(changed), files: unique(files), results: status.results || {}, trust: ["authenticated", "isolated"].includes(status.trust) ? status.trust : "", git_error: text(status.git_error).slice(0, 200), symbols: symbolSummary(status),
+    changed: unique(changed), files: unique(files), results: status.results || {}, trust: ["authenticated", "isolated"].includes(status.trust) ? status.trust : "", git_error: text(status.git_error).slice(0, 200), status,
     waiting: text(status.waiting_reason), step: commandPreview(status.now), sync: text(claim?.sync_mode),
     reported: !!claim?.resource, quota: status.quota,
   };
@@ -164,9 +166,50 @@ export function renderMachines(rows, now, expected) {
   }).join("\n\n") || "No machine has an active agent status on this account.";
 }
 
-const prUrl = (url) => typeof url === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url);
-function renderAgent(a, now) {
-  const state = a.reported || a.local ? a.state.replaceAll("_", " ") : "no recent hook status";
+const pull = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/;
+const prUrl = (url) => typeof url === "string" && pull.test(url);
+
+// Hooks report historical URLs, including PRs another session later merged.
+// Check only canonical GitHub references in one bounded read. Unknown stays
+// out of the compact view, and --full always works without GitHub.
+export async function openAgentPRs(rows, run) {
+  const urls = new Set();
+  for (const { status } of rows.values()) {
+    const results = status?.status?.results;
+    const last = results?.last_pr;
+    for (const url of [last?.url, ...list(results?.prs).slice(0, 10)]) {
+      if (prUrl(url) && url.length <= 240 && !(last?.action === "merged" && url === last.url)) urls.add(url);
+      if (urls.size === 40) break;
+    }
+    if (urls.size === 40) break;
+  }
+  const refs = [...urls];
+  if (!refs.length) return new Set();
+  const fields = refs.map((url, i) => {
+    const [, owner, repo, number] = url.match(pull);
+    return `r${i}:repository(owner:"${owner}",name:"${repo}"){pullRequest(number:${number}){state}}`;
+  });
+  try {
+    const data = await run(`query { ${fields.join(" ")} }`);
+    return new Set(refs.filter((_, i) => data?.["r" + i]?.pullRequest?.state === "OPEN"));
+  } catch { return new Set(); }
+}
+
+function fileList(files, width) {
+  if (files.length <= 3 && visibleLength(files.join(", ")) <= width) return files.join(", ");
+  const count = Math.min(3, files.length);
+  const prefix = count + (count === 1 ? " file: " : " files: ");
+  const more = files.length > count ? " +" + (files.length - count) + " more" : "";
+  const room = Math.floor((width - prefix.length - more.length - (count - 1) * 2) / count);
+  if (room < 2) return files.length + (files.length === 1 ? " file" : " files");
+  return prefix + files.slice(0, count).map(file => fit(file, room)).join(", ") + more;
+}
+
+function renderAgent(a, now, { full, width, openPRs }) {
+  const idle = !full && a.state === "idle" && a.task && !a.runningTask && !a.waiting;
+  const label = a.reported || a.local ? a.state.replaceAll("_", " ") : "no recent hook status";
+  const paint = a.state === "working" ? c.green : a.state === "waiting_for_you" ? c.yellow : c.dim;
+  const state = full ? label : paint(label) + (idle ? " · last task done" : "");
   const at = lastActivity(a, now);
   const updated = staleWorking(a, now) ? "stale " + elapsed(at, now) : at && age(at, now);
   // Shown only when the server verified more than a name the agent chose (ADR 0055).
@@ -178,34 +221,48 @@ function renderAgent(a, now) {
   if (a.workspace && a.state === "idle") {
     lines.push(a.workspace + (a.verified ? " · verified workspace" : " · unverified workspace, inbox only"));
   }
-  if (a.task) lines.push("Task  " + a.task);
+  if (!full && a.runningTask) lines.push("Task  " + a.runningTask);
+  else if (a.task && !idle) lines.push("Task  " + a.task);
   if (a.repo || a.branch) lines.push([a.repo, a.branch && "branch " + a.branch].filter(Boolean).join(" · "));
   if (a.waiting) lines.push("Waiting  " + a.waiting);
-  if (a.step && a.step !== a.task) lines.push("Last step  " + a.step);
-  if (a.changed.length) lines.push("Changed  " + a.changed.join(", "));
+  if (a.step && a.step !== a.task && (full || (!idle && !/^PR (opened|updated|merged) https:\/\/github\.com\//.test(a.step)))) lines.push("Last step  " + a.step);
+  if (a.changed.length) lines.push("Changed  " + (full ? a.changed.join(", ") : fileList(a.changed, width - 13)));
   else if (Number.isInteger(a.results.files_changed) && a.results.files_changed > 0) lines.push("Changed  " + a.results.files_changed);
   else if (a.results.files_changed === null && a.git_error) lines.push("Changed  unknown (" + a.git_error + ")");
-  if (a.symbols) lines.push("Symbols  " + a.symbols);
-  if (a.files.length) lines.push("Holds  " + a.files.join(", "));
+  const symbols = symbolSummary(a.status, full);
+  if (symbols) lines.push("Symbols  " + symbols);
+  if (a.files.length) lines.push("Holds  " + (full ? a.files.join(", ") : fileList(a.files, width - 11)));
   const last = a.results.last_pr;
   const event = ["opened", "updated", "merged"].includes(last?.action) && prUrl(last.url);
   const prs = unique(list(a.results.prs).filter(prUrl)).filter((url) => !event || url !== last.url);
-  if (prs.length) lines.push("PRs  " + prs.join(", "));
-  if (event) lines.push("PR " + last.action + " " + last.url);
+  if (full) {
+    if (prs.length) lines.push("PRs  " + prs.join(", "));
+    if (event) lines.push("PR " + last.action + " " + last.url);
+  } else {
+    if (event && last.action !== "merged") prs.unshift(last.url);
+    const refs = prs.filter(url => openPRs.has(url)).slice(0, 2).map(url => {
+      const [, , repo, number] = url.match(pull);
+      return (repo === a.repo ? "" : repo) + "#" + number;
+    });
+    if (refs.length) lines.push("PRs  " + refs.join(", "));
+  }
   const quota = quotaLine(a.quota, now);
   if (quota) lines.push("Quota  " + quota);
   const tests = a.results.tests;
   const command = commandPreview(tests?.command);
-  if (command || typeof tests?.ok === "boolean") {
+  if ((command || typeof tests?.ok === "boolean") && (full || !tests.at || now - date(tests.at) <= 86400_000)) {
     lines.push(["Tests " + (tests.ok === true ? "passed" : tests.ok === false ? "failed" : "result unknown"),
       command, date(tests.at) && age(date(tests.at), now)].filter(Boolean).join(" · "));
   }
-  return "  " + lines.join("\n    ");
+  return lines.map((line, i) => {
+    const row = (i ? "    " : "  ") + line;
+    return full ? row : fit(row, width);
+  }).join("\n");
 }
 
-export function renderAgents(rows, now = Date.now()) {
-  const result = groups(rows, false).map((agents) => [heading(agents, now),
-    ...agents.map((agent) => renderAgent(agent, now))].join("\n")).join("\n\n") || "No agents are active right now.";
+export function renderAgents(rows, now = Date.now(), { full = false, width = columns() || 100, openPRs = new Set() } = {}) {
+  const result = groups(rows, false).map((agents) => [full ? heading(agents, now) : fit(heading(agents, now), width),
+    ...agents.map((agent) => renderAgent(agent, now, { full, width, openPRs }))].join("\n")).join("\n\n") || "No agents are active right now.";
   return [...rows.values()].some((item) => !item.status && item.files.length)
     ? result + "\n\nFile claims remain until released or expired. Use `memro release <file>` to free a stale claim." : result;
 }

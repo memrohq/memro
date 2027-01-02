@@ -2516,6 +2516,9 @@ export function toolCheckouts(input, tool, last = {}) {
   if (command && !invocations.length) files.push(...shellFiles(command));
   const dirs = files.filter((f) => typeof f === "string" && f).map((f) => path.dirname(path.resolve(dir, f)));
   dirs.push(...invocations.map(gitDirectory));
+  // A test or build can run in a linked worktree while the adapter stays
+  // in the primary checkout. Only an explicit working directory counts.
+  if (!dirs.length && command && (toolDir(args) || input.workdir)) dirs.push(dir);
   if (!dirs.length) return null;
 
   // Newest first. Resolve aliases before comparing drive casing and slashes.
