@@ -78,3 +78,35 @@ excludes startup, search, Blood process execution and answer generation.
 Use these figures to reproduce the experiment, not to set a machine-specific
 CI timing threshold. Evaluate unseen repositories, real prompt delivery,
 independent actions and permission isolation before considering rollout.
+
+## Transfer check on real commit messages
+
+Run `node cli/bench/quality/evidence-history.mjs` from a full checkout.
+This uses the same pre-existing GitHub-history labels as the quality suite.
+For an optional additional check, prepare two public metadata snapshots
+outside your checkout and pass their paths in the documented order.
+The evaluator consumes only these local JSON files. It never executes
+project code or contacts GitHub.
+
+```sh
+snapshots=$(mktemp -d)
+for pair in p-limit:a8a6fbec4e0e866d6d779b10889bb4f5567e70eb ky:1feef4d0774c3704a5bf1e36f3c9f4e10367b72a
+do
+  name=${pair%:*}
+  gh api "repos/sindresorhus/$name/commits?sha=${pair#*:}&per_page=100" \
+    -q '[.[] | {id:.sha, content:.commit.message, created_at:.commit.committer.date}]' > "$snapshots/$name.json"
+done
+node cli/bench/quality/evidence-history.mjs "$snapshots/p-limit.json" "$snapshots/ky.json"
+```
+
+The packer was unchanged for the transfer check. At 75afffee70, Memro
+history had 26 available labels among 30 questions. 21 were retrieved.
+Both packers retained the expected commits on 15 of 26 questions at 180
+and 18 of 26 at 512. Both retained all required commits on six questions
+each for [p-limit](https://github.com/sindresorhus/p-limit/tree/a8a6fbec4e0e866d6d779b10889bb4f5567e70eb)
+and [ky](https://github.com/sindresorhus/ky/tree/1feef4d0774c3704a5bf1e36f3c9f4e10367b72a)
+at both budgets. No paired gains or losses were observed. The external
+questions were written after inspecting the subjects. These small,
+easily matched cases are a transfer smoke test, not an independent
+blind evaluation. Commit IDs cannot establish whether the exact answer
+was present or used. Keep this comparison separate from span retention.

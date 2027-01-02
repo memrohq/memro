@@ -125,3 +125,14 @@ test("the optional replay reader sees only packed input and no answer labels", (
   assert.equal(summarize(result).correct, 0);
   assert.equal(summarize(result).wrongWithCompleteEvidence, Number(result[0].context.complete));
 });
+
+test("history comparison requires every referenced commit and separates unavailable labels", async () => {
+  const { compareHistory } = await import("../bench/quality/evidence-history.mjs");
+  const items = ["User decided on a retry limit.", "Queue retries stop after five attempts."]
+    .map((content,i) => ({ project_id:"demo", id:String(i), content, created_at:"2026-01-01T00:00:00Z" }));
+  const result = compareHistory("demo",items,[
+    ["retry limit", "0"], ["retry limit","0","unavailable"], ["queue","0","1"],
+  ],180);
+  assert.deepEqual(result,{ project:"demo", budget:180, questions:3, available:2,
+    retrieved:1, baseline:1, candidate:1, wins:[], losses:[] });
+});
