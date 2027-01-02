@@ -177,6 +177,9 @@ test("offline connect installs a local MCP server and new sessions recall acknow
   // Reuse this fixture's ephemeral port and remove its home at teardown.
   server.close();
   server = null;
+  // The in-process listener stopped, but its PID is the still-live test
+  // runner. Model a stopped daemon, not a sandbox blocking a live one.
+  fs.writeFileSync(path.join(home, ".memro", "local.json"), JSON.stringify({ ...readLocal(), pid: undefined }));
   const [, , restarted, rejected] = await run(entry.args,
     call("recall", { query: "invoices", project_id: "shop" }),
     call("recall", { query: "uncommittedtoken", project_id: "fault" }));

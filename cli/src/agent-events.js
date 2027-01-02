@@ -137,7 +137,6 @@ export async function agentCommand(args, connect, out = console.log) {
     [...states.values(), "disconnected"].includes(until);
   if (!valid) throw Error("Use agent list, agent inspect <id>, agent wait <id> --until <state>, or events --watch.");
   const local = await connect();
-  if (!local) throw Error("Local coordinator unavailable. Run memro doctor.");
   for await (const event of runtimeEvents(local)) {
     if (action === "--watch") { out(JSON.stringify(event)); continue; }
     if (action === "list") return out(JSON.stringify(event.agents));
