@@ -121,7 +121,9 @@ export async function discoverCoordinator(script, { verify = true, localOnly = t
       if (error.code === "unreachable") throw error;
     }
     if (!waitingForWinner && (child.exitCode !== null || child.signalCode)) {
-      if (!localOnly || !writerBusy()) break;
+      // An installed observer may launch a local writer even without
+      // offline credentials. Its sibling can still be preparing SQLite.
+      if (localOnly ? !writerBusy() : child.exitCode === portOccupiedExit) break;
       waitingForWinner = true;
     }
   }
