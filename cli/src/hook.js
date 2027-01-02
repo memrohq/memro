@@ -644,7 +644,9 @@ async function hookReply(res, route, json, local) {
     // Only the local coordinator uses holder for display. Cloud responses
     // carry an agent ID, and older local versions sent the literal "local".
     if (route === "/coordination/claim" && !receipt.granted && typeof receipt.holder === "string" && receipt.holder !== "local") {
-      receipt.display = oneLine(receipt.holder);
+      // The label alone cannot distinguish two windows of the same tool.
+      const name = oneLine(receipt.holder);
+      receipt.display = receipt.holder_session ? name + " (" + oneLine(receipt.holder_session) + ")" : name;
     }
     return receipt;
   }

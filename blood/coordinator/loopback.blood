@@ -166,7 +166,7 @@ pub fn main() -> u8
                 return code
             }
         }
-        let host = std.sys.Env.var_non_empty("HOSTNAME") ?? std.sys.Env.var_non_empty("COMPUTERNAME") ?? ""
+        let host = std.sys.Env.hostname() ?? ""
         provide { std.sys.Signals.Live, std.tasks.PoolTasks, LoopbackListener(std.os.current_pid().to_u64(),std.text.ascii_lower_str(host)), LoopbackClient } {
             let status = run()?
             if status == 0 && args.len() == 1 && args[0] == "--init" {

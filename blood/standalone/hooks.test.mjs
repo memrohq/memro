@@ -7,6 +7,24 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
+
+test("standalone hook recognizes the local holder without hostname environment variables", async t => {
+  const { home, env, run, start, request } = fixture(t);
+  delete env.HOSTNAME;
+  delete env.COMPUTERNAME;
+  env.MEMRO_REPO = "shop";
+  run(["--init"]);
+  await start();
+  const session_id = "codex:owner";
+  await request("claim", { session_id, resource: "agents/" + session_id, status: { tool: "Codex", machine: os.hostname() } });
+  await request("claim", { session_id, resource: "shop/cart.js" });
+  const input = { session_id: "22222222", cwd: home, hook_event_name: "PreToolUse",
+    tool_name: "Edit", tool_input: { file_path: "cart.js", new_string: "cart()" } };
+  const block = JSON.parse(run(["--hook"], JSON.stringify(input))).hookSpecificOutput;
+  assert.equal(block.permissionDecision, "deny");
+  assert.match(block.permissionDecisionReason, /Codex holds shop\/cart\.js .*codex:owner/);
+});
 
 test("native Claude hooks guard edits, warn about Git, and wake only an opted-in idle window",async t=>{
   const {home,env,run,call,start,request}=fixture(t);

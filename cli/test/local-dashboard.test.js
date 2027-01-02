@@ -28,7 +28,8 @@ async function start(t, binary) {
     node = await serve({ port: 0, cloud: null });
     return node;
   }
-  const env = { PATH: "", HOSTNAME: os.hostname(), SystemRoot: process.env.SystemRoot,
+  // Standalone launchers such as launchd supply neither HOSTNAME nor COMPUTERNAME.
+  const env = { PATH: "", SystemRoot: process.env.SystemRoot,
     HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_LOCAL_PORT: "0" };
   assert.equal(spawnSync(binary, ["--init"], { cwd: home, env, timeout: 10000 }).status, 0);
   child = spawn(binary, ["--offline"], { cwd: home, env, stdio: "ignore" });

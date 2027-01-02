@@ -1323,7 +1323,7 @@ export function startFast(port) {
   const child = spawn(fastBinary(), ["--offline"], {
     cwd: path.dirname(localFile()), detached: true, stdio: "ignore",
     env: { HOME: memroHome(), USERPROFILE: memroHome(), MEMRO_HOME: memroHome(),
-      MEMRO_LOCAL_PORT: String(port), HOSTNAME: os.hostname(), SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP },
+      MEMRO_LOCAL_PORT: String(port), SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP },
   });
   child.on("error", () => {});
   child.unref();

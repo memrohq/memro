@@ -58,7 +58,7 @@ priv fn holder_names(rows: Vec<Map<str,std.json.Value>>, now: u64, machine: str 
         let tool = short_label(note_field(status,"tool"))
         if tool.is_empty() { continue }
         let host = short_label(note_field(status,"machine"))
-        if !machine.is_empty() && !host.is_empty() && host != machine && std.text.ascii_lower_str(host) != hostname {
+        if !machine.is_empty() && !hostname.is_empty() && !host.is_empty() && host != machine && std.text.ascii_lower_str(host) != hostname {
             names.insert(session.clone(),"$tool on $host")
         } else { names.insert(session.clone(),tool.clone()) }
     }
