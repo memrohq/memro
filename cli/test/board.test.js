@@ -7,7 +7,7 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { agentRows, main } from "../src/cli.js";
-import { boardVersion, renderAgents, renderConflicts, renderMachines } from "../src/board.js";
+import { boardVersion, openAgentPRs, renderAgents, renderConflicts, renderMachines } from "../src/board.js";
 import { probeBoard } from "../src/doctor.js";
 
 const now = Date.parse("2026-12-23T12:00:00Z");
@@ -70,7 +70,7 @@ for (const tool of tools) {
         changed_files: [{ path: root + "/src/a.js" }], results: { prs: [url, "https://invalid.invalid/path"],
           last_pr: { action: "opened", url }, tests: { command: "node --test", ok: false } } });
       const file = { resource: "repo/file", session_id: session };
-      const out = renderAgents(agentRows([claim, file, file]), now);
+      const out = renderAgents(agentRows([claim, file, file]), now, { full: true });
       for (const value of [session, name, "waiting for you", "Waiting  approval", "1s ago", "Review imports", "fix/imports",
         root + "/src/a.js", "Holds  repo/file", "PR opened " + url, "Tests failed", "node --test", "Running tests"]) {
         assert.ok(out.includes(value), value);
@@ -80,6 +80,66 @@ for (const tool of tools) {
     }
   });
 }
+
+test("agents compact and full snapshots with 30 changes, 16 holds and 9 PRs", async () => {
+  const names = (n, prefix) => Array.from({ length: n }, (_, i) => prefix + (i + 1));
+  const files = names(30, "src/f"), holds = names(16, "app/h");
+  const prs = names(9, "https://github.com/org/app/pull/");
+  prs[2] = "https://github.com/org/mobile/pull/70";
+  const task = "Check the checkout\n" + "x".repeat(90);
+  const row = lease("codex:s", { repo: "app", branch: "topic", task, changed_files: files,
+    changed_symbols: [], used_symbols: [], now: "PR merged " + prs[8],
+    results: { prs, last_pr: { action: "merged", url: prs[8] },
+      tests: { ok: true, command: "node --test", at: new Date(now - 2 * 86400_000).toISOString() } } });
+  const rows = agentRows([row, ...holds.map(resource => ({ resource, session_id: "codex:s" }))]);
+  const openPRs = await openAgentPRs(rows, async query => {
+    assert.match(query, /repository\(owner:"org",name:"mobile"\).*pullRequest\(number:70\)/);
+    assert.doesNotMatch(query, /checkout|src\/|number:9\)/);
+    return Object.fromEntries(["MERGED","OPEN","OPEN","CLOSED","OPEN"].map((state,i) => ["r"+i, { pullRequest:{ state } }]));
+  });
+  const header = ["box · Windows · last seen 1s ago", "  codex:s · Codex · working · 1s ago"];
+  const compact = renderAgents(rows, now, { width: 64, openPRs });
+  assert.equal(compact, [...header, "    Task  Check the checkout " + "x".repeat(34) + "…",
+    "    app · branch topic", "    Changed  3 files: src/f1, src/f2, src/f3 +27 more",
+    "    Holds  3 files: app/h1, app/h2, app/h3 +13 more", "    PRs  #2, mobile#70"].join("\n"));
+  assert.equal(renderAgents(rows, now, { full: true, width: 64 }), [...header,
+    "    Task  " + task.replace("\n", " "), "    app · branch topic", "    Last step  PR merged " + prs[8],
+    "    Changed  " + files.join(", "), "    Symbols  0 changed (0 contract), 0 used",
+    "    Holds  " + holds.join(", "), "    PRs  " + prs.slice(0,-1).join(", "),
+    "    PR merged " + prs[8], "    Tests passed · node --test · 2d ago"].join("\n"));
+  const unavailable = await openAgentPRs(rows, () => { throw Error("unavailable"); });
+  assert.doesNotMatch(renderAgents(rows, now, { openPRs: unavailable }), /PRs|github\.com/);
+  const narrow = renderAgents(rows, now, { width: 42, openPRs });
+  assert.ok(narrow.split("\n").every(line => line.length <= 42));
+  assert.match(narrow, /\+27 more/);
+});
+
+test("a newer worktree event wins over a refreshed primary heartbeat in either order", () => {
+  const main = lease("codex:s", { repo:"app", checkout:"/app@box", branch:"main",
+    changed_files:["untracked.txt"], event_at_ms: now-5000 }, 100);
+  const linked = lease("codex:s", { repo:"app", checkout:"/trees/dispatch@box", branch:"dispatch",
+    changed_files:["worker.js"], event_at_ms: now-2000 }, 2000);
+  for (const claims of [[main,linked],[linked,main]]) {
+    assert.equal(renderAgents(agentRows(claims), now), [
+      "box · Windows · last seen 2s ago", "  codex:s · Codex · working · 2s ago",
+      "    app · branch dispatch", "    Changed  worker.js",
+    ].join("\n"));
+  }
+});
+
+test("idle prompts stay in full history, but running tasks and fresh tests remain visible", () => {
+  const row = lease("codex:s", { state:"idle", task:"A previous request", now:"Checking",
+    results:{ tests:{ ok:false, command:"node --test", at:new Date(now - 60000).toISOString() } } });
+  const view = renderAgents(agentRows([row]), now);
+  assert.match(view, /idle · last task done/);
+  assert.match(view, /Tests failed · node --test · 1m ago/);
+  assert.doesNotMatch(view, /previous request|Checking/);
+  assert.match(renderAgents(agentRows([row]), now, { full:true }), /A previous request/);
+  const rows = agentRows([row]);
+  rows.get("codex:s").runningTask = "Review changes";
+  assert.match(renderAgents(rows, now), /Task  Review changes/);
+  assert.doesNotMatch(renderAgents(rows, now), /last task done|previous request/);
+});
 
 test("agents omits zero changed files and keeps a positive count when paths are unavailable", () => {
   const view = (files_changed) => renderAgents(agentRows([lease("codex:s", { results: { files_changed } })]), now);
@@ -207,18 +267,33 @@ test("commands query one account snapshot and omit plans, probes and expired row
   });
   const fetch = t.mock.method(globalThis, "fetch", async (url) => {
     assert.equal(new URL(url).pathname, "/coordination/active");
-    const conflict = { conflicts: [{ with: "peer:b", files: [{ path: "repo/main.js", lines: "12" }] }] };
+    const conflict = { changed_symbols: [], used_symbols: [], conflicts: [{ with: "peer:b", files: [{ path: "repo/main.js", lines: "12" }] }] };
     return Response.json({ claims: [lease("codex:live", conflict), lease("doctor:probe", conflict), { resource: "plans/x", session_id: "plan:temp" },
       { ...lease("codex:expired", conflict), expires_at: "2000-01-01T00:00:00Z" }] });
   });
   const output = [];
   t.mock.method(console, "log", (line) => output.push(line));
   for (const command of ["agents", "machines", "conflicts"]) await main([command, "--local", "--key", "fixture"]);
-  assert.equal(fetch.mock.callCount(), 3);
+  await main(["agents", "--full", "--local", "--key", "fixture"]);
+  assert.equal(fetch.mock.callCount(), 4);
+  assert.doesNotMatch(output[0], /Symbols/);
+  assert.match(output[3], /Symbols  0 changed/);
   assert.equal(output[2], "codex:live ↔ peer:b\n  repo/main.js:12");
   assert.match(output[0], /codex:live/);
   assert.match(output[1], /1 working/);
   assert.doesNotMatch(output.join(" "), /expired|doctor:|plan:temp/);
+  fetch.mock.mockImplementation(async url => {
+    if (new URL(url).pathname === "/coordination/active") return Response.json({
+      claims: [lease("codex:live", { state:"idle", task:"Previous job" }), lease("codex:other", { state:"idle", task:"Older job" })],
+    });
+    assert.equal(new URL(url).search, "?state=running");
+    return Response.json({ tasks: [{ state:"running", assignee:"codex:live", title:"Still testing" }] });
+  });
+  await main(["agents", "--local", "--key", "fixture"]);
+  assert.match(output[4], /codex:live .*\n    Task  Still testing/);
+  assert.match(output[4], /codex:other .*idle · last task done/);
+  assert.doesNotMatch(output[4], /Previous job|Older job/);
+  assert.equal(fetch.mock.callCount(), 6);
 });
 
 const account = { api: "https://board.invalid", key: "account" };

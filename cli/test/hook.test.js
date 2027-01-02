@@ -1819,6 +1819,7 @@ test("active checkout switches immediately and stays through reads, prompts and 
   git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "base");
   git("worktree", "add", "-qb", "topic", wt);
   fs.writeFileSync(path.join(wt, "only-here.js"), "hello");
+  fs.writeFileSync(path.join(root, "primary-only.txt"), "unrelated");
   serve(inbox([]));
   // Each event gets its own millisecond: on a tie, idle beats a later "working",
   // and on a fast machine the command after Stop could share its stamp.
@@ -1830,6 +1831,10 @@ test("active checkout switches immediately and stays through reads, prompts and 
   };
   const command = (cmd, workdir) => send({ hook_event_name: "PreToolUse", tool_name: "exec_command", tool_input: { cmd, workdir } });
   assert.equal((await command("git status", root)).branch, "main");
+  const inWorktree = await command("node --test", wt);
+  assert.equal(inWorktree.branch, "topic");
+  assert.ok(inWorktree.changed_files.some(f => f.path.endsWith("only-here.js")));
+  assert.ok(!inWorktree.changed_files.some(f => f.path.endsWith("primary-only.txt")));
   const current = await command("git diff", wt);
   assert.equal(current.branch, "topic");
   assert.ok(current.changed_files.some((f) => f.path.endsWith("only-here.js")));

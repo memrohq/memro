@@ -20,6 +20,11 @@ test("piped standalone board shows one live snapshot without Node or inbox text"
   assert.ok(view.includes("expires "+hold.expires_at));
   assert.match(view, /bob holds shop\/checkout\.ts/);
   assert.doesNotMatch(view, /private|\x1b/);
+  for (const path of ["a", "b", "c"]) await request("claim", { resource: "shop/" + path, session_id: "bob" });
+  assert.match(run(["board"]), /bob holds 3 files: .* \+1 more/);
+  const full = run(["board", "--full"]);
+  for (const file of ["checkout.ts", "a", "b", "c"]) assert.ok(full.includes("bob holds shop/" + file + " "));
+  assert.doesNotMatch(full, /private|\x1b/);
   await request("release", { lease_id: hold.lease_id, status: "abandoned" });
   assert.doesNotMatch(run(["board"]), /checkout/);
 });
