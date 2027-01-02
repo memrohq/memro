@@ -144,5 +144,8 @@ test("an installed hook falls back to Node if the fast executable disappears", {
 });
 
 // The four-platform Blood job sets this only after building the coordinator.
-// Exercise its real MCP client and the same policy cases as the Node suite.
-if (process.env.MEMRO_BLOOD_TEST_BINARY) await import("./memory-context.test.js");
+// Exercise real MCP and edit hooks against the same cases as the Node suite.
+if (process.env.MEMRO_BLOOD_TEST_BINARY) {
+  await import("./memory-context.test.js");
+  await import("./download-check.test.js");
+}
