@@ -1,0 +1,40 @@
+// Copyright 2027 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace evidence
+
+// Benchmark only. Node sends bounded integer features, never note text or
+// reference labels. A capped cost penalty keeps short distractors in check.
+@derive(std.Json)
+priv struct Feature {
+    relevance: u64,
+    support: u64,
+    source: u64,
+    freshness: u64,
+    cost: u64,
+}
+
+priv fn score(f: Feature) -> u64 {
+    let cost = if f.cost > 128 { 128u64 } else { f.cost }
+    (f.relevance + f.support + f.source + f.freshness) * 1024 / (128 + cost)
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let data = std.sys.Stdio.read_all_bytes(1048576)?
+        let rows = std.json.decode_bytes<Vec<Feature>>(data.view_of()) ?? return 2
+        let scores: Vec<u64> = []
+        for row in rows {
+            if row.relevance > 1000 || row.support > 1000 || row.source > 1000 || row.freshness > 1000 { return 2 }
+            scores.push(score(row))
+        }
+        std.sys.Stdio.write_out(std.json.encode(scores))?
+        0
+    }
+}
+
+test "short distractors cannot beat strong support just on length" {
+    let direct = Feature { relevance:80, support:100, source:10, freshness:10, cost:400 }
+    let weak = Feature { relevance:30, support:0, source:0, freshness:10, cost:1 }
+    assert score(direct) > score(weak)
+}

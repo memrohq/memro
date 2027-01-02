@@ -9,7 +9,7 @@ import { createSearch } from "../../src/local-search.js";
 // A local proxy for coding retrieval. The existing questions label GitHub
 // issues and PRs. Git has only merged PRs and their commit messages. Show
 // unavailable evidence separately, never add the reference answers to search.
-export function measureHistory() {
+export function historyCorpus() {
   const root = new URL("../../../", import.meta.url);
   const questions = JSON.parse(fs.readFileSync(new URL("bench/github_history/questions.json", root), "utf8"));
   const git = args => execFileSync("git", args, {
@@ -29,6 +29,11 @@ export function measureHistory() {
     prNumbers.add(number);
     notes.push({ id: fields[i].trim(), pr: number, created_at: fields[i + 1], content, project_id: "memro" });
   }
+  return { questions, notes, prNumbers, revision };
+}
+
+export function measureHistory() {
+  const { questions, notes, prNumbers, revision } = historyCorpus();
   const search = createSearch({ immutable: true });
   let scorable = 0, top1 = 0, top3 = 0;
   for (const { question, evidence } of questions) {
