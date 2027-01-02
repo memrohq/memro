@@ -10,7 +10,7 @@ import { hookUpdatesEnabled, readHookVersion, shouldReplaceHook, validHookVersio
 import { memroHome } from "./home.js";
 import { readCredentials } from "./keychain.js";
 import { readLocal } from "./local.js";
-import { isNewer, readUpdateCache, saveUpdateCache, stableVersion } from "./update-check.js";
+import { isNewer, readUpdateCache, saveUpdateCache, stableVersion, updateHint } from "./update-check.js";
 
 const usage = "Usage: memro update [--check] [--yes]";
 
@@ -37,8 +37,8 @@ function runtimeLines() {
 function versions(current, latest, cached) {
   const release = latest ? latest + (cached ? " (last checked)" : "") : "not checked";
   const lines = [`Memro CLI    ${current}`, ...runtimeLines(), `npm latest   ${release}`];
-  if (isNewer(latest, current)) lines.push("Update available. Run memro update.");
-  else if (cached) lines.push("Run memro update --check to check npm now.");
+  if (isNewer(latest, current)) lines.push(`Update available. Run ${updateHint()}.`);
+  else if (cached) lines.push(`Run ${updateHint(process.env, true)} to check npm now.`);
   return lines.join("\n");
 }
 
