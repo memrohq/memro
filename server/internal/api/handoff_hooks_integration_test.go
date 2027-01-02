@@ -313,6 +313,7 @@ func testHandoff(t *testing.T, local bool) {
 		waitForCards(since)
 	}
 	resume()
+	expectOnce(lead, review.ID+" (Rank local facts) is being revised. The worker picked up the requested changes")
 	if got := hook(worker, "SessionStart"); !strings.Contains(got, "Prefer the active repository") || !strings.Contains(got, "abc123") || !strings.Contains(got, "(running)") {
 		t.Fatalf("lost feedback while revising: %s", got)
 	}
@@ -325,6 +326,7 @@ func testHandoff(t *testing.T, local bool) {
 	code, b := humanTaskCall(e, owner.session, team, "POST", path+"/review", map[string]any{"decision": "approve", "attempt_id": attempt, "note": "Confirmed correction"})
 	e.must(200, code, b, "human approval")
 	expectOnce(worker, review.ID+" (Rank local facts) was approved: Confirmed correction")
+	expectOnce(lead, review.ID+" (Rank local facts) was approved by a person")
 	var commit string
 	if err := e.st.Pool.QueryRow(t.Context(), "SELECT approved_commit FROM coordination_task_attempts WHERE id=$1", attempt).Scan(&commit); err != nil || commit != "def456" {
 		t.Fatalf("approved %q: %v", commit, err)

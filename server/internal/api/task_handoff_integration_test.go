@@ -33,6 +33,11 @@ func inbox(t *testing.T, e *env, key, session string) string {
 // The task row and event must roll back too, so a retry can deliver once.
 func failTaskInbox(t *testing.T, e *env, id string) func() {
 	t.Helper()
+	return failTaskInboxFor(t, e, id, "")
+}
+
+func failTaskInboxFor(t *testing.T, e *env, id, session string) func() {
+	t.Helper()
 	events := func() int {
 		t.Helper()
 		var count int
@@ -43,7 +48,11 @@ func failTaskInbox(t *testing.T, e *env, id string) func() {
 	}
 	before := events()
 	prefix := strings.ReplaceAll("Task "+id+" ", "'", "''")
-	if _, err := e.st.Pool.Exec(t.Context(), "ALTER TABLE coordination_intents ADD CONSTRAINT test_task_inbox_failure CHECK (NOT starts_with(intent, '"+prefix+"')) NOT VALID"); err != nil {
+	match := "starts_with(intent, '" + prefix + "')"
+	if session != "" {
+		match += " AND resource = 'inbox/" + strings.ReplaceAll(session, "'", "''") + "'"
+	}
+	if _, err := e.st.Pool.Exec(t.Context(), "ALTER TABLE coordination_intents ADD CONSTRAINT test_task_inbox_failure CHECK (NOT ("+match+")) NOT VALID"); err != nil {
 		t.Fatal(err)
 	}
 	drop := sync.OnceFunc(func() {
@@ -100,6 +109,10 @@ func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
 	attempt := task.Attempt.AttemptID
 	status, b = taskCall(e, owner.key, worker, "POST", "/coordination/tasks/"+task.ID+"/transition", map[string]any{"to": "running", "attempt_id": attempt})
 	e.must(200, status, b, "start")
+	const pickup = "is being revised. The worker picked up the requested changes"
+	if strings.Contains(inbox(t, e, owner.key, lead), pickup) {
+		t.Fatal("an initial start is not a correction pickup")
+	}
 	restore = failTaskInbox(t, e, task.ID)
 	status, b = taskCall(e, owner.key, worker, "POST", "/coordination/tasks/"+task.ID+"/question", map[string]any{"attempt_id": attempt, "kind": "question", "text": "Which repo?"})
 	e.must(500, status, b, "question must fail with its inbox write")
@@ -164,8 +177,25 @@ func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
 
 	// A correction is a second review round, even if both arrive within one second.
 	path := "/coordination/tasks/" + task.ID
-	status, b = taskCall(e, owner.key, worker, "POST", path+"/transition", map[string]any{"to": "running", "attempt_id": attempt})
+	resume := func(id string) (int, []byte) {
+		return taskCall(e, owner.key, worker, "POST", path+"/transition", map[string]any{"to": "running", "attempt_id": id})
+	}
+	status, b = resume("att_stale")
+	e.must(409, status, b, "stale worker cannot acknowledge a correction")
+	restore = failTaskInbox(t, e, task.ID)
+	status, b = resume(attempt)
+	e.must(500, status, b, "resume rolls back if pickup cannot be delivered")
+	restore()
+	status, b = resume(attempt)
 	e.must(200, status, b, "resume correction")
+	status, b = resume(attempt)
+	e.must(409, status, b, "a repeated resume cannot acknowledge twice")
+	if got := inbox(t, e, owner.key, lead); strings.Count(got, task.ID+" (Rank recall) "+pickup) != 1 || strings.Contains(got, "was approved") {
+		t.Errorf("expected one correction pickup and no approval: %q", got)
+	}
+	if got := inbox(t, e, owner.key, worker); strings.Contains(got, pickup) {
+		t.Errorf("worker received their own pickup: %q", got)
+	}
 	result["commit"] = "def456"
 	verification["commit"] = "def456"
 	result["summary"] = "ranked by repo first"
@@ -180,14 +210,30 @@ func TestTaskHandoffLoopBetweenAgents(t *testing.T) {
 	}
 	status, b = review(lead, "approve")
 	e.must(403, status, b, "creator still cannot approve correction")
-	restore = failTaskInbox(t, e, task.ID)
-	status, b = humanTaskCall(e, owner.session, team, "POST", path+"/review", map[string]any{"attempt_id": attempt, "decision": "approve", "note": "verified correction"})
-	e.must(500, status, b, "approval must fail with its inbox write")
-	restore()
-	status, b = humanTaskCall(e, owner.session, team, "POST", path+"/review", map[string]any{"attempt_id": attempt, "decision": "approve", "note": "verified correction"})
+	approve := func() (int, []byte) {
+		return humanTaskCall(e, owner.session, team, "POST", path+"/review", map[string]any{"attempt_id": attempt, "decision": "approve", "note": "verified correction"})
+	}
+	// Either write must fail the approval. If the creator's write fails
+	// second, the worker's first notice must roll back too.
+	for _, recipient := range []string{worker, lead} {
+		restore = failTaskInboxFor(t, e, task.ID, recipient)
+		status, b = approve()
+		e.must(500, status, b, "approval must fail with its inbox write")
+		restore()
+		if got := inbox(t, e, owner.key, worker); strings.Contains(got, "was approved") {
+			t.Fatalf("worker saw a rolled-back approval: %q", got)
+		}
+	}
+	status, b = approve()
 	e.must(200, status, b, "person approves correction")
-	if got := inbox(t, e, owner.key, worker); !strings.Contains(got, task.ID+" (Rank recall) was approved: verified correction.") {
+	if got := inbox(t, e, owner.key, worker); strings.Count(got, task.ID+" (Rank recall) was approved: verified correction.") != 1 {
 		t.Fatalf("missing verdict: %q", got)
+	}
+	if got := inbox(t, e, owner.key, lead); strings.Count(got, task.ID+" (Rank recall) was approved by a person") != 1 || strings.Contains(got, "verified correction") {
+		t.Errorf("creator should get the outcome once without the reviewer's note: %q", got)
+	}
+	if got := inbox(t, e, owner.key, "codex:other"); strings.Contains(got, task.ID) {
+		t.Errorf("a bystander received a handoff notice: %q", got)
 	}
 	var approved string
 	if err := e.st.Pool.QueryRow(t.Context(), "SELECT approved_commit FROM coordination_task_attempts WHERE id=$1", attempt).Scan(&approved); err != nil || approved != "def456" {
