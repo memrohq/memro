@@ -94,6 +94,23 @@ test("only active content reaches MCP, without raw private, shadow or metadata f
   }
 });
 
+// Exercise the ticket-bound preview on the same tasks as real tools/call.
+async function boardReader({ port, token }) {
+  assert.ok(port > 0 && port !== 47817);
+  async function post(path, bearer, body) {
+    const response = await fetch("http://127.0.0.1:" + port + "/dashboard/" + path, {
+      method: "POST", headers: { Authorization: "Bearer " + bearer, "Content-Type": "application/json" },
+      redirect: "error", body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    assert.ok(!text.includes("private-canary"));
+    return JSON.parse(text);
+  }
+  const { ticket } = await post("ticket", token, { project_id: "shop" });
+  return async context_query => ({ results: (await post("view", ticket, { context_query })).context.results });
+}
+
 // Exercise real retrieval, admission, selection and serialization on both
 // sides. Give the distractions the same audience so policy cannot mask a miss.
 async function checkTaskSwitch(save, configure, readers) {
@@ -175,7 +192,7 @@ test("installed full and lite MCP suppress unapproved notes, including direct cr
     assert.deepEqual(await read(lite,"elsewhere"),{results:[]});
   }
   await checkTaskSwitch(text => save(text, "shop"), policy => fs.writeFileSync(file, JSON.stringify(policy)),
-    [query => read(false, "shop", query), query => read(true, "shop", query)]);
+    [query => read(false, "shop", query), query => read(true, "shop", query), await boardReader(server)]);
   fs.writeFileSync(file,"{");
   assert.deepEqual(await read(false,"shop"),{results:[]});
 });
@@ -239,7 +256,7 @@ test("native MCP and coordinator enforce the policy with no Node on PATH", {
     fs.rmSync(home, { recursive:true, force:true, maxRetries:8 });
   });
   fs.mkdirSync(profile);
-  const { port } = await startBlood(home, false, stops);
+  const { port, token } = await startBlood(home, false, stops);
   assert.ok(port > 0 && port !== 47817);
   const invoke = (name, args, mode = "1") => {
     const input = { jsonrpc:"2.0",id:1,method:"tools/call",params:{ name,arguments:args } };
@@ -270,7 +287,7 @@ test("native MCP and coordinator enforce the policy with no Node on PATH", {
   assert.deepEqual(invoke("recall",{ query,project_id:"other" }), { results:[] });
   assert.deepEqual(invoke("recall",{ query },"0"), { results:[] });
   await checkTaskSwitch(content => invoke("remember", { content }).id, policy => fs.writeFileSync(file, JSON.stringify(policy)),
-    [query => invoke("recall", { query })]);
+    [query => invoke("recall", { query }), await boardReader({ port, token })]);
   fs.writeFileSync(file,"{");
   assert.deepEqual(invoke("recall",{ query }), { results:[] });
 });

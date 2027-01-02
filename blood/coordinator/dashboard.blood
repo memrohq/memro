@@ -83,12 +83,16 @@ priv fn dashboard(req: http.Request, id: u32, bound: u64, token: str, machine: s
         return std.sync.Shared.with_mutex(tickets,{ mut bank => mint_ticket(mut bank,scope,tick) })
     }
     let project = std.sync.Shared.with_mutex(tickets,{ mut bank => ticket_scope(bank,auth,tick) }) ?? return error_reply(401,"unauthorized")
-    let query = board_input(req,"query",500) ?? return error_reply(400,"expected query")
+    let preview = board_input(req,"context_query",500)
+    let query = preview ?? board_input(req,"query",500) ?? return error_reply(400,"expected query")
     let args: Map<str,std.json.Value> = Map.new()
     args.insert("query",string(query.trim()))
     args.insert("project_id",string(project))
     let now = (std.time.wall_ns()/1000000).to_u64()
-    let result = std.sync.Shared.with_mutex(memory,{ mut mem => recall(mem,mem.ix,args,dir,false,now,.Some(machine.clone())) })
+    let result = std.sync.Shared.with_mutex(memory,{ mut mem =>
+        if preview.is_some() { context_search(mem,dir,args,now,.Some(machine.clone())) }
+        else { recall(mem,mem.ix,args,dir,false,now,.Some(machine.clone())) }
+    })
     let completed = std.sys.Clock.now()
     if std.sync.Shared.with_mutex(tickets,{ mut bank => ticket_scope(bank,auth,completed) }) is .None {
         return error_reply(401,"expired ticket")
@@ -98,7 +102,8 @@ priv fn dashboard(req: http.Request, id: u32, bound: u64, token: str, machine: s
 
 // Read the snapshot directly. The normal active route can commit cleanup.
 // Only these fields are visible, including for imported or older notes.
-priv fn board_response(dir: str, machine: str, now: u64, hits: Vec<Map<str,std.json.Value>>) -> http.Response needs { std.sys.Fs } {
+priv fn board_response(dir: str, machine: str, now: u64, hits: Vec<Map<str,std.json.Value>>,
+    context: Option<std.json.Value> = .None) -> http.Response needs { std.sys.Fs } {
     let state = read<Snapshot>(std.path.join(dir,"local-state.json"),.{}) ?? return error_reply(503,"state unavailable")
     if !valid(state) { return error_reply(503,"state unavailable") }
     // The presence lease can follow its file claims in the snapshot.
@@ -122,7 +127,8 @@ priv fn board_response(dir: str, machine: str, now: u64, hits: Vec<Map<str,std.j
     }
     let out: Map<str,std.json.Value> = Map.new()
     out.insert("machine_id",string(machine))
-    out.insert("search_mode",string("keyword"))
+    if context is .Some(page) { out.insert("context",page.clone()) }
+    else { out.insert("search_mode",string("keyword")) }
     out.insert("claims",std.json.Value.parse(std.json.encode(claims)) ?? return error_reply(500,"encoding"))
     out.insert("results",std.json.Value.parse(std.json.encode(notes)) ?? return error_reply(500,"encoding"))
     http.Response.json(200,out)

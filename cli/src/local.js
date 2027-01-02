@@ -22,7 +22,7 @@ import { isDeepStrictEqual } from "node:util";
 import { verifiedBinary } from "./blood-download.js";
 import fs from "node:fs";
 import http from "node:http";
-import { rankPermitted } from "./memory-context.js";
+import { previewContext, rankPermitted } from "./memory-context.js";
 import { fitSearchBudget } from "./recall-budget.js";
 import os from "node:os";
 import path from "node:path";
@@ -188,18 +188,24 @@ export function createLocalMemory({ file = memoryFile(), idleMs, now = () => Dat
       index.appended(previous, items);
       return [200, { id: item.id, stored: items.length, limit: WARN_AT, ...(conflict && { possible_contradiction: conflict }) }];
     },
-    context(request) {
+    context(request, preview = false) {
+      const empty = [200, preview ? { context: null } : { results: [] }];
       try {
-        if (!refreshHistory()) return [200, { results: [] }];
+        if (!refreshHistory()) return empty;
         const rules = path.join(path.dirname(file), "context-policy.json");
         const before = fs.readFileSync(rules);
         const policy = JSON.parse(before.toString("utf8"));
         const history = items;
-        const results = rankPermitted(items, request, policy, (rows, query) =>
-          createSearch().rank(rows, query, { project: policy.project, limit: 20, now: now() }));
-        if (!refreshHistory() || items !== history || !before.equals(fs.readFileSync(rules))) return [200, { results: [] }];
-        return [200, { results }];
-      } catch { return [200, { results: [] }]; }
+        let ranked = false;
+        const results = rankPermitted(items, request, policy, (rows, query) => {
+          ranked = true;
+          return createSearch().rank(rows, query, { project: policy.project, limit: 20, now: now() });
+        });
+        if (!ranked || (preview && policy.project !== policy.project.trim())) return empty;
+        const response = preview ? { context: previewContext(results, request.query, policy) } : { results };
+        if (!refreshHistory() || items !== history || !before.equals(fs.readFileSync(rules))) return empty;
+        return [200, response];
+      } catch { return empty; }
     },
     search({ query = "", limit = "10", project_id: project = "", mode, distinct: requested, token_budget: budget, explain, recent }) {
       if (!refreshHistory()) return changed();

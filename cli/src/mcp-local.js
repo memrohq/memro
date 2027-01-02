@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { discoverCoordinator, probeCoordinator } from "./coordinator-discovery.js";
 import { coordinatorFetch, checkReceipt } from "./coordinator-response.js";
 import { filteredRecall } from "./memory-context.js";
 import { fitSearchBudget } from "./recall-budget.js";
@@ -8,10 +9,10 @@ export { fitRecallBudget } from "./recall-budget.js";
 import fs from "node:fs";
 import path from "node:path";
 import { conversationID } from "./conversation-id.js";
-import { randomUUID, createHmac } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { execFileSync, spawn } from "./child.js";
+import { execFileSync } from "./child.js";
 import { readCredentials } from "./keychain.js";
 import { markStale } from "./memory-staleness.js";
 import { memroHome } from "./home.js";
@@ -54,22 +55,6 @@ const liteTools = [
     query: string, project_id: injected, limit: { type: "integer", minimum: 1, maximum: 50 },
   }, ["query"]),
 ];
-
-// Authenticate the listener before sending it a token or memory. A stale
-// local.json can name a port since taken by an unrelated program.
-async function target() {
-  try {
-    const { port, token } = settings("local.json");
-    if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) return;
-    const url = "http://127.0.0.1:" + port;
-    const nonce = randomUUID();
-    const res = await fetch(url + "/health?nonce=" + nonce, { redirect: "error", signal: AbortSignal.timeout(1500) });
-    const health = res.ok && await res.json();
-    if (health?.proof === createHmac("sha256", token).update(nonce).digest("hex")) {
-      return { url, token, saveIds: health.save_ids === true, memoryMaxChars: health.memory_max_chars, distinct: health.distinct_search, blood: health.engine === "blood", vectors: health.query_vectors === true };
-    }
-  } catch { /* starting up or not yet listening */ }
-}
 
 // Docker and older coordinators expose only the first 50 raw candidates.
 // A full page there cannot tell us whether another distinct fact exists.
@@ -124,19 +109,8 @@ async function request(route, body, budget) {
     return responseData(route, res);
   }
   if (creds?.mode !== "local") throw Error("Start memro local up or run memro connect --offline first.");
-  let local = await target();
-  if (!local) {
-    const script = fileURLToPath(new URL(installed ? "./memro-local.mjs" : "./local.js", import.meta.url));
-    const child = spawn(process.execPath, [script], { cwd: path.parse(script).root, detached: true, stdio: "ignore" });
-    child.on("error", () => {});
-    child.unref();
-    const deadline = Date.now() + 10000;
-    while (!local && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 100));
-      local = await target();
-    }
-  }
-  if (!local) throw Error("Local coordinator unavailable. Run memro doctor.");
+  const local = await discoverCoordinator(() =>
+    fileURLToPath(new URL(installed ? "./memro-local.mjs" : "./local.js", import.meta.url)));
   if (body?.save_id && !local.saveIds) throw Error("Update and restart the offline coordinator to use save_id.");
   if (!local.distinct) route = boundedSearch(route);
   if (route === "/memory") body = {...body, saved_via:"mcp"};
@@ -311,7 +285,7 @@ async function nativeSession() {
     const home = memroHome();
     const bin = path.join(home, ".memro", "bin", "memro-blood");
     const { verifiedBinary } = await import("./blood-download.js");
-    if (!verifiedBinary(bin) || !(await target())?.blood) return;
+    if (!verifiedBinary(bin) || !(await probeCoordinator(cfg))?.blood) return;
     const { projectOf } = await import("./memro-hook.mjs");
     const project = projectOf();
     if (!project) return;

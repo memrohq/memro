@@ -124,6 +124,58 @@ for (const [name,binary] of engines) test(name + " offline dashboard is scoped, 
   assert.equal(JSON.parse((await request(view,outside,query)).text).results.length,1);
 });
 
+for (const [name,binary] of engines) test(name + " board previews only context full MCP would send", async t => {
+  const { port, token } = await start(t, binary);
+  const request = client(port);
+  const file = path.join(process.env.MEMRO_HOME, ".memro", "context-policy.json");
+  const policy = { project: "shop", audience: "public", labels: {} };
+  async function save(content, label = "public", project_id = "shop") {
+    const response = await request("/memory", token, { project_id, content });
+    assert.equal(response.code, 200);
+    const { id } = JSON.parse(response.text);
+    policy.labels[id] = label;
+    return { id, content };
+  }
+  const visible = await save("Memro graph uses violet.");
+  await save("Memro video private-canary");
+  await save("Memro graph private-canary", "private");
+  await save("Memro graph constraint-canary", "constraint");
+  await save("Memro graph scope-canary", "public", "other");
+  await save("Memro graph stale-canary", "stale");
+  await save("Memro graph budget-canary " + "x".repeat(1300));
+  await request("/coordination/claim", token, { session_id:"agent", resource:"shop/file" });
+  const ticket = async project_id => JSON.parse((await request("/dashboard/ticket", token, { project_id })).text).ticket;
+  const key = await ticket("shop");
+  const view = "/dashboard/view", query = "Memro graph";
+  async function preview(context_query = query, bearer = key) {
+    const res = await request(view, bearer, { context_query });
+    assert.equal(res.code, 200);
+    assert.doesNotMatch(res.text, /canary|policy\.json/);
+    const data = JSON.parse(res.text);
+    assert.deepEqual(data.results, []);
+    assert.equal(data.claims[0].resource, "shop/file");
+    return data.context;
+  }
+  assert.equal(await preview(), null);
+  fs.writeFileSync(file, JSON.stringify(policy));
+  assert.equal((await request(view,key,{query,context_query:query})).code, 400);
+  assert.equal((await request(view,key,{context_query:query},{Origin:"https://example.org"})).code, 403);
+  assert.equal((await request(view,token,{context_query:query})).code, 401);
+  assert.equal(await preview(query, await ticket("other")), null);
+  assert.equal(await preview(""), null);
+  assert.deepEqual(await preview(), {
+    results: [visible], omitted: { unrelated: 1, negated: 0, duplicate: 0, limited: 1 },
+  });
+  const negative = await preview("Do not use Memro graph");
+  assert.deepEqual(negative.results, []);
+  assert.equal(negative.omitted.negated, 3);
+  fs.writeFileSync(file, "{");
+  assert.equal(await preview(), null);
+  const ordinary = JSON.parse((await request(view,key,{query})).text);
+  assert.equal("context" in ordinary, false);
+  assert.ok(ordinary.results.some(note => note.content.includes("private-canary")));
+});
+
 test("viewing the Node dashboard leaves handoff cleanup to the coordinator", async t => {
   // Freeze the conflict monitor's scheduled active scan, which legitimately
   // runs cleanup on its own. Only the dashboard should read during this test.

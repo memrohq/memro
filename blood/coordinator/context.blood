@@ -145,6 +145,12 @@ priv fn context_recall(root: str, args: Map<str,std.json.Value>, session: str, p
     let found = LocalClient.exchange(server,"/context",std.json.encode(request))
     let hits = found.get("results") ?? return .None
     if hits.len() > 20 || (std.sys.Fs.read_text(file) ?? return .None) != before { return .None }
+    context_page(hits,args,policy,false)
+}
+
+// Share selection and packing with MCP. Only the dashboard gets counts.
+priv fn context_page(hits: std.json.Value, args: Map<str,std.json.Value>, policy: ContextPolicy, preview: bool) -> Option<std.json.Value> {
+    let query = field(args,"query")
     let notes: Vec<ContextNote> = []
     let ids: Vec<str> = []
     for i in 0..hits.len() {
@@ -174,7 +180,21 @@ priv fn context_recall(root: str, args: Map<str,std.json.Value>, session: str, p
         if results.len() >= limit { break }
     }
     let budget = if args.contains("token_budget") { std.num.clamp(number(args,"token_budget"),16,300) } else { 300u64 }
-    pack_value(results,budget,"")
+    let page = pack_value(results,budget,"") ?? return .None
+    if !preview { return .Some(page) }
+    let sent = page.get("results") ?? return .None
+    let omitted: Map<str,u64> = Map.new()
+    for reason in ["unrelated","negated","duplicate"] { omitted.insert(reason.clone(),0) }
+    let active = 0u64
+    for reason in reasons {
+        if reason == "active" { active += 1 }
+        else if omitted.contains(reason) { omitted.insert(reason.clone(),(omitted.get(reason) ?? 0)+1) }
+    }
+    omitted.insert("limited",active-sent.len())
+    let out = std.json.object()
+    out.push("results",sent)
+    out.push("omitted",std.json.Value.parse(std.json.encode(omitted)) ?? return .None)
+    .Some(std.json.ObjectBuilder.finish(move out))
 }
 
 // Only plain records in the local owner's profile can be approved by ID.
@@ -210,13 +230,21 @@ priv fn context_rows(rows: Vec<Map<str,std.json.Value>>, policy: ContextPolicy) 
     permitted
 }
 
-priv fn context_search(mem: Memory, dir: str, args: Map<str,std.json.Value>, now: u64) -> http.Response needs { std.sys.Fs } {
-    let empty = error_reply(400,"Context unavailable")
-    let text = std.sys.Fs.read_text(std.path.join(dir,"context-policy.json")) ?? return empty
-    let policy = std.json.decode<ContextPolicy>(text) ?? return empty
+priv struct ContextPreview { machine: str, policy: ContextPolicy, before: str }
+
+priv fn context_search(mem: Memory, dir: str, args: Map<str,std.json.Value>, now: u64, board: Option<str> = .None) -> http.Response needs { std.sys.Fs } {
+    if ranked_context(mem,dir,args,now,board) is .Some(response) { return response.clone() }
+    if board is .Some(machine) { return board_response(dir,machine,now,[],.Some(.Null)) }
+    error_reply(400,"Context unavailable")
+}
+
+priv fn ranked_context(mem: Memory, dir: str, args: Map<str,std.json.Value>, now: u64, board: Option<str>) -> Option<http.Response> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(dir,"context-policy.json")) ?? return .None
+    let policy = std.json.decode<ContextPolicy>(text) ?? return .None
     let query = field(args,"query")
     if mem.poisoned || query.trim().is_empty() || std.text.char_count(query) > 10000 ||
-        (args.get("project_id") ?? .Null).as_str() != .Some(policy.project.clone()) { return empty }
+        policy.project != policy.project.trim() || (policy.audience != "private" && policy.audience != "public") ||
+        (args.get("project_id") ?? .Null).as_str() != .Some(policy.project.clone()) { return .None }
     let rows = context_rows(mem.rows,policy)
     let ix = index_notes(rows)
     let subset = Memory { rows,ix,receipts:Map.new() }
@@ -225,7 +253,11 @@ priv fn context_search(mem: Memory, dir: str, args: Map<str,std.json.Value>, now
     request.insert("query",string(query))
     request.insert("limit",string("20"))
     request.insert("mode",string("keyword"))
-    recall(subset,subset.ix,request,dir,false,now)
+    if board is .Some(machine) {
+        let preview = ContextPreview { machine:machine.clone(), policy, before:text }
+        return .Some(recall(subset,subset.ix,request,dir,false,now,.None,.Some(preview)))
+    }
+    .Some(recall(subset,subset.ix,request,dir,false,now))
 }
 
 test "disallowed data does not enter the context index" {

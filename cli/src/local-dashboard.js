@@ -15,7 +15,7 @@ function shell() {
   return { html, csp };
 }
 
-async function readField(req, key, max) {
+async function readField(req, keys, max) {
   if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") return;
   const parts = [];
   let bytes = 0;
@@ -25,7 +25,9 @@ async function readField(req, key, max) {
     parts.push(chunk);
   }
   const data = JSON.parse(Buffer.concat(parts).toString("utf8"));
-  if (typeof data?.[key] === "string" && data[key].length <= max && Object.keys(data).length === 1) return data[key];
+  const fields = Object.keys(data ?? {});
+  if (fields.length === 1 && keys.includes(fields[0]) && typeof data[fields[0]] === "string" &&
+      data[fields[0]].length <= max) return data;
 }
 
 // The CLI mints short-lived, read-only tickets. Never give browser scripts
@@ -53,7 +55,7 @@ export function dashboard({ token, machine, memory, boardClaims, now = Date.now 
     if (req.url === "/dashboard/ticket") {
       if (origin !== undefined || site !== undefined) return send(403, "Forbidden");
       if (authorization !== "Bearer " + token) return send(401, "Unauthorized");
-      const project = await readField(req, "project_id", 200);
+      const project = (await readField(req, ["project_id"], 200))?.project_id;
       if (project === undefined) return send(400, "Expected project_id");
       if (tickets.size >= 32) tickets.delete(tickets.keys().next().value);
       const ticket = randomBytes(32).toString("hex");
@@ -63,8 +65,14 @@ export function dashboard({ token, machine, memory, boardClaims, now = Date.now 
     if (req.url !== "/dashboard/view") return send(404, "Not found");
     const scope = tickets.get(authorization);
     if (!scope) return send(401, "Expired or invalid link");
-    const query = await readField(req, "query", 500);
-    if (query === undefined) return send(400, "Expected query");
+    const input = await readField(req, ["query", "context_query"], 500);
+    if (!input) return send(400, "Expected query");
+    if (input.context_query !== undefined) {
+      const [, { context }] = memory.context({ project_id: scope.project, query: input.context_query.trim() }, true);
+      if (scope.until <= now() || !tickets.has(authorization)) return send(401, "Expired link");
+      return send(200, { machine_id: machine, claims: boardClaims(), results: [], context });
+    }
+    const { query } = input;
     const [status, found] = await memory.search({ project_id: scope.project || randomUUID(),
       query: query.trim(), limit: "10", recent: !query.trim(), explain: "true" });
     if (status !== 200) return send(status, "Search unavailable");

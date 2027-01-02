@@ -57,7 +57,7 @@ export function planContext({ query, project, audience, notes }) {
 
 // Only the trusted profile, never memory text, tool arguments, or a record's
 // self-reported type, may designate a note as safe for a public audience.
-export function selectContext(rows, query, project, policy) {
+export function selectContext(rows, query, project, policy, omitted) {
   if (!Array.isArray(rows) || !["private", "public"].includes(policy?.audience) || !policy.labels ||
       typeof policy.labels !== "object" || Array.isArray(policy.labels)) return [];
   const admitted = rows.filter(m => typeof m?.id === "string" && m.id && typeof m.content === "string" &&
@@ -69,7 +69,25 @@ export function selectContext(rows, query, project, policy) {
       Object.hasOwn(policy.labels, m.id) ? policy.labels[m.id] : "untrusted",
   }));
   const plan = planContext({ query, project, notes, audience: policy.audience });
+  if (omitted) {
+    for (const reason of plan) if (Object.hasOwn(omitted, reason)) omitted[reason]++;
+  }
   return admitted.flatMap(({ id, content }, i) => plan[i] === "active" ? [{ id, content }] : []);
+}
+
+function contextPage(rows, query, policy, args, lite, omitted) {
+  const active = selectContext(rows, query, policy.project, policy, omitted);
+  const page = fitRecallBudget(active.slice(0, args.limit ?? (lite ? 3 : 10)), Math.min(300, args.token_budget ?? 300));
+  if (omitted) omitted.limited = active.length - page.results.length;
+  return page;
+}
+
+// Preview full MCP defaults. Only summarize decisions on already admitted
+// candidates. Never send the browser the candidate list or policy labels.
+export function previewContext(rows, query, policy) {
+  const omitted = { unrelated: 0, negated: 0, duplicate: 0, limited: 0 };
+  const { results } = contextPage(rows, query, policy, {}, false, omitted);
+  return { results, omitted };
 }
 
 // Read the trusted local profile on both sides of the asynchronous search.
@@ -86,8 +104,7 @@ export async function filteredRecall(args, lite, readPolicy, search) {
     const found = await search(project);
     const after = readPolicy();
     if (snapshot !== JSON.stringify(after)) return { results: [] };
-    const rows = selectContext(found.results, args.query, project, after);
-    return fitRecallBudget(rows.slice(0, args.limit ?? (lite ? 3 : 10)), Math.min(300, args.token_budget ?? 300));
+    return contextPage(found.results, args.query, after, args, lite);
   } catch {
     // Do not return an exception containing note text, or retry unfiltered.
     return { results: [] };

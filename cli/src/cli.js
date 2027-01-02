@@ -1,8 +1,9 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-import { coordinatorFetch, checkReceipt } from "./coordinator-response.js";
-import { execFile, execFileSync, spawn, spawnSync } from "./child.js";
+import { discoverCoordinator } from "./coordinator-discovery.js";
+import { CoordinatorError, coordinatorFetch, checkReceipt } from "./coordinator-response.js";
+import { execFile, execFileSync, spawnSync } from "./child.js";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs";
@@ -511,62 +512,20 @@ const restartOffline = "When agents are idle, run `memro local off`, then `memro
 /** The local coordinator for an offline machine, started if it isn't running. */
 async function offlineCoordinator({ installed = false, signal } = {}) {
   // The installed observer also serves signed-in accounts on Node 18.
-  if (!installed || savedOffline()) requireSqlite();
-  const reach = async () => {
-    signal?.throwIfAborted();
-    const { port, token } = readLocal();
-    if (!port || !token) return null;
-    const nonce = installed ? randomUUID() : "";
-    const probe = new AbortController();
-    const cancel = () => probe.abort();
-    signal?.addEventListener("abort", cancel, { once: true });
-    const timer = setTimeout(cancel, 300);
-    let health;
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/health` + (nonce ? "?nonce=" + nonce : ""), {
-        redirect: "error", signal: probe.signal,
-      });
-      if (res.ok) health = await res.json();
-    } catch { return null; }
-    finally {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", cancel);
-    }
-    if (!health || (nonce && health.proof !== createHmac("sha256", token).update(nonce).digest("hex"))) return null;
-    return { url: `http://127.0.0.1:${port}`, token, memoryMaxChars: health?.memory_max_chars,
-      localEmbeddings: health?.local_embeddings };
-  };
-  let target = await reach();
-  signal?.throwIfAborted();
-  if (!target) {
-    let script = fileURLToPath(new URL("./local.js", import.meta.url));
-    if (installed) {
-      const hooks = path.dirname(HOOK_FILE());
-      script = path.join(hooks, "memro-local.mjs");
-      if (!fs.existsSync(script)) installHookFiles(hooks);
-    }
-    // Windows keeps the child’s working directory locked until it exits.
-    const env = { ...process.env, MEMRO_HOME: memroHome() };
-    // An observer cannot choose the saved account's daemon credentials.
-    if (installed) {
-      for (const key of Object.keys(env)) if (/^MEMRO_API_(KEY|URL)$/i.test(key)) delete env[key];
-    }
-    const child = spawn(process.execPath, [script], {
-      cwd: path.parse(script).root, detached: true, stdio: "ignore",
-      env,
-    });
-    let failed = false;
-    child.once("error", () => { failed = true; });
-    child.unref();
-    // The losing child exits before the writer-lock winner publishes its
-    // listener. Both launchers must allow the same cold-start window.
-    const deadline = performance.now() + 10000;
-    while (!target && !failed && performance.now() < deadline) {
-      await new Promise((done) => setTimeout(done, 100));
-      target = await reach();
-    }
+  const localOnly = !installed || savedOffline();
+  if (localOnly) requireSqlite();
+  const env = { ...process.env, MEMRO_HOME: memroHome() };
+  // An observer cannot choose the saved account's daemon credentials.
+  if (installed) {
+    for (const key of Object.keys(env)) if (/^MEMRO_API_(KEY|URL)$/i.test(key)) delete env[key];
   }
-  return target;
+  return discoverCoordinator(() => {
+    if (!installed) return fileURLToPath(new URL("./local.js", import.meta.url));
+    const hooks = path.dirname(HOOK_FILE());
+    const script = path.join(hooks, "memro-local.mjs");
+    if (!fs.existsSync(script)) installHookFiles(hooks);
+    return script;
+  }, { verify: installed, localOnly, signal, env });
 }
 
 /** Offline: coordination routes come from this machine; anything that needs an
@@ -586,7 +545,6 @@ async function offlineRequest(route, method, json, signal, headers = {}) {
   }
   const target = await offlineCoordinator({ signal });
   signal?.throwIfAborted();
-  if (!target) return { ok: false, status: 503, data: { message: "The local coordinator didn't start. Run memro doctor. If another user has the port, set MEMRO_LOCAL_PORT to a free port and retry." } };
   // Older coordinators silently slice by UTF-16 units. Never send them
   // a valid Unicode memory they cannot store intact.
   if (saving && json.content.length > memoryMaxChars && target.memoryMaxChars !== memoryMaxChars) {
@@ -1183,6 +1141,11 @@ async function connect(opts) {
   // Stop before the wizard can discover providers or install a local model.
   if (opts.offline && !localServer && hasAccountKey(opts, saved)) return keepAccount(opts);
   if (opts.offline && !localServer) requireSqlite();
+  // An agent shell may have no terminal. Don't run tool discovery or
+  // present a cancelled wizard as a successful offline installation.
+  if (opts.offline && !opts.yes && !opts.clients && !interactive()) {
+    throw Error("No terminal. Run `memro connect --offline --client codex` or pass --yes for all detected tools.");
+  }
   const hasAccount = Boolean(localServer || saved?.api_key || process.env.MEMRO_API_KEY || opts.key);
   const askWhere = ask && !opts.offline && !opts.apiExplicit && !hasAccount;
   const offerQuick = askWhere && !saved && !opts.scopeExplicit && opts.memory && opts.hooks
@@ -1375,7 +1338,13 @@ async function connect(opts) {
     const installed = installLocalTools(opts, { targets, scope, cwd, preserveRemote: true, ...summary });
     return summary.finish(installed, targets);
   }
-  if (opts.offline) return connectOffline(opts, { targets, scope, cwd, summary });
+  if (opts.offline) {
+    try { return await connectOffline(opts, { targets, scope, cwd, summary }); }
+    catch (err) {
+      if (!["EACCES", "EPERM", "EROFS"].includes(err.code)) throw err;
+      throw Error("Offline setup needs write access to the Memro profile. Retry from a shell with a writable MEMRO_HOME.");
+    }
+  }
 
   // Project files may already be tracked. Refuse inline credentials before
   // signing in or moving offline memories, even with --yes.
@@ -1695,7 +1664,6 @@ function showHandoffCleanup(event) {
 
 async function boardTarget() {
   const target = await offlineCoordinator();
-  if (!target) throw Error("No local coordinator. Run memro doctor.");
   // Only disclose the coordinator token after verifying the saved listener.
   const nonce = randomUUID();
   const health = await fetch(target.url + "/health?nonce=" + nonce, {
@@ -2390,9 +2358,13 @@ async function doctor(opts) {
   const localOnly = offline(creds) && !other && !opts.key;
   const boardAPI = other ? opts.api : creds?.api_url || opts.api;
   if (localOnly) {
-    const target = await offlineCoordinator();
     ui.line(`Mode       ${ui.c.dim("offline only: no account, nothing leaves this machine")}`);
-    (target ? ui.ok : ui.fail)("Local coordinator", target ? target.url : "not running; it starts with the next agent hook");
+    const target = await offlineCoordinator().catch(err => {
+      if (!(err instanceof CoordinatorError)) throw err;
+      ui.report(ui.c.yellow("! ") + err.message);
+      return null;
+    });
+    if (target) ui.ok("Local coordinator", target.url);
     if (target && target.memoryMaxChars == null) {
       ui.warn("An older coordinator is still running. If it doesn't update automatically, restart it. " + restartOffline);
     }
@@ -2883,12 +2855,16 @@ export async function main(argv) {
     // from keyword-only search may run it as their first command.
     autoUpdateHooks();
     await configureLight(path.dirname(memoryFile()), { provider: "local", model: profile.model });
-    const target = await offlineCoordinator();
-    if (target && !target.localEmbeddings) {
+    const target = await offlineCoordinator().catch(err => {
+      if (!(err instanceof CoordinatorError)) throw err;
+      ui.report("Model saved. " + err.message);
+      return null;
+    });
+    if (!target) return;
+    if (!target.localEmbeddings) {
       return ui.warn("Model saved. The running coordinator cannot confirm local embedding support. " + restartOffline);
     }
-    return ui.line(target ? "Reindexing in the background. Keyword search stays available."
-      : "Model saved. Reindexing will begin when the local coordinator starts.");
+    return ui.line("Reindexing in the background. Keyword search stays available.");
   }
   if (opts.command === "embeddings") return (await import("./embedding-choices.js")).embeddings(opts.args);
   if (opts.command === "migration") {
@@ -2936,8 +2912,8 @@ async function runCommand(opts) {
       if ((opts.command === "events") !== (opts.args[0] === "--watch")) throw Error("Use memro events --watch.");
       const { agentCommand } = await import("./agent-events.js");
       return agentCommand(opts.args, async () => {
-        if (!readLocal().enabled) throw Error("Enable local coordination with memro local on or memro connect --offline.");
-        return await offlineCoordinator({ installed: true }) && readLocal();
+        if (!(readLocal().enabled ?? savedOffline())) throw Error("Enable local coordination with memro local on or memro connect --offline.");
+        return offlineCoordinator({ installed: true });
       });
     }
     case "conflicts":
