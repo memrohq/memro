@@ -134,6 +134,33 @@ test("worktree ownership denies git writes by a different session and permits ex
   }
 });
 
+test("a checkout move stops a stale presence blocking git but preserves live owners", () => {
+  const session = "claude-code:reviewer";
+  const a = path.join(TEMP, "checkout-a"), b = path.join(TEMP, "checkout-b");
+  for (const dir of [a,b]) git(TEMP, "init", "-q", "-b", "main", dir);
+  const row = (dir, at) => ({resource:"agents/"+session, session_id:session,
+    status:{state:"working", checkout:dir+"@"+os.hostname(), event_at_ms:at}, heartbeat_at:new Date(at).toISOString()});
+  const lease = {lease_id:"current", expires_at:new Date(Date.now()+60000).toISOString()};
+  const write = (cwd, claims) => ownedWorktreeWrite({command:"git add file", cwd, sessionId:"codex:writer", claims});
+  const here = {...row(a,300), ...lease};
+  const visit = {...row(b,200), heartbeat_at:new Date(400).toISOString()}; // re-synced after the move
+  assert.equal(ownedWorktreeWrite({command:"git status", cwd:b, sessionId:session, claims:[here]}),null);
+  for (const claims of [[visit,here],[here,visit]]) {
+    assert.equal(write(b,claims),null);
+    assert.equal(write(a,claims)?.owner,session);
+  }
+  const legacy = dir => ({...claim(session, {dir,branch:"main"}), heartbeat_at:new Date(dir===a ? 300 : 200).toISOString()});
+  assert.equal(write(b, [legacy(b), legacy(a)]), null, "legacy reports use their heartbeat");
+  const peer = claim("codex:owner", {dir:b, branch:"main"});
+  assert.equal(write(b, [visit, here, peer])?.owner, "codex:owner", "a different agent still owns B");
+  assert.equal(write(b,[row(a,100),visit])?.owner,session, "newest presence still owns B");
+  assert.equal(write(b,[visit,row(a,300)]),null, "a second presence can supersede the first");
+  assert.equal(write(b,[{...visit,...lease},row(a,300)])?.owner,session, "a live lease still protects B");
+  assert.equal(write(b,[{...visit,...lease,expires_at:new Date(0).toISOString()}]),null);
+  assert.equal(write(b,[{...visit,released_at:new Date(450).toISOString()}]),null);
+  assert.equal(write(b,[{...visit,status:{...visit.status,state:"finished"}},here]),null);
+});
+
 test("two worktrees with a real merge-tree conflict are detected and both sessions are told", async () => {
   const { repo, worktrees } = setup("real-conflict", { uncommittedSession: "agent-b" });
   const base = git(repo, "rev-parse", "main");
