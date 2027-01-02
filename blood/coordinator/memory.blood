@@ -286,7 +286,7 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
         if (std.sys.Fs.read_text(std.path.join(dir,"context-policy.json")) ?? "") != view.before { page = .Null }
         return board_response(dir,view.machine,now,[],.Some(page))
     }
-    if board is .Some(machine) { return board_response(dir,machine,now,results) }
+    if board is .Some(machine) { return board_response(dir,machine,now,results,.None,field(args,"graph") == "true",window.prior || window.dated) }
     let mode = if meaning.is_empty() { "keyword" } else { "hybrid" }
     if tokens > 0 { return pack(results,tokens,if hybrid { mode } else { "" }) }
     let answer: Map<str, std.json.Value> = Map.new()

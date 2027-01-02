@@ -72,7 +72,7 @@ Usage
   npx memro-cli mcp          Serve offline memory and coordination over stdio
   npx memro-cli remember "<fact>"
                              Keep a fact for this project (on this machine when offline)
-  npx memro-cli recall [--ids] [--sources] [--why] [--token-budget N] <query>
+  npx memro-cli recall [--ids] [--sources] [--why] [--graph] [--token-budget N] <query>
                              Show matching memories. Add --sources for origin, --why for match details.
   memro share --team <id> --project <id> | --topic <name> | --all
                              Preview personal memories, then confirm or undo a batch
@@ -96,6 +96,7 @@ Usage
   npx memro-cli deny <agent> [reason]
                              Refuse it; the reason goes to the agent as its instruction
   npx memro-cli board --web   Private read-only dashboard for offline mode
+                             Add --open to launch a browser or --stop to revoke this project’s links.
   npx memro-cli board --why   List holders, machines and lease expirations
   npx memro-cli board         A live board in the terminal: agents by machine, the
                              message feed, and a chat line to message an agent
@@ -367,6 +368,11 @@ export function parseArgs(argv) {
       opts.tokenBudget = Number(value);
     } else if (a === "--web" && opts.command === "board") {
       opts.web = true;
+    } else if (opts.command === "board" && (a === "--open" || a === "--stop")) {
+      if (opts.webAction) throw Error("Choose --open or --stop.");
+      opts.webAction = a;
+    } else if (a === "--graph" && opts.command === "recall") {
+      opts.graph = true;
     } else if (a === "--why" && ["board", "agents", "recall"].includes(opts.command)) {
       opts.why = true;
     } else if (a === "--sources" && opts.command === "recall") {
@@ -1682,18 +1688,22 @@ async function boardTarget() {
   return target;
 }
 
-async function webBoard() {
+async function webBoard(action) {
+  const stop = action === "--stop";
   if (!offline()) throw Error("The local web board requires offline mode.");
   const target = await boardTarget();
   const response = await fetch(target.url + "/dashboard/ticket", {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(3000),
     headers: { Authorization: "Bearer " + target.token, "Content-Type": "application/json" },
-    body: JSON.stringify({ project_id: projectOf() || "" }),
+    body: JSON.stringify({ [stop ? "revoke_project" : "project_id"]: projectOf() || "" }),
   });
   const data = response.ok && await response.json();
-  if (!/^[a-f0-9]{64}$/.test(data?.ticket)) throw Error("Dashboard unavailable. " + restartOffline);
+  if (stop && data?.revoked === true) return console.log("Dashboard links revoked for this project. Local coordination is still running.");
+  if (stop || !/^[a-f0-9]{64}$/.test(data?.ticket)) throw Error("Dashboard unavailable. " + restartOffline);
   console.log("Private read-only link for 15 minutes. Do not share it.");
-  console.log(target.url + "/dashboard#" + data.ticket);
+  const link = target.url + "/dashboard#" + data.ticket;
+  console.log(link);
+  if (action === "--open") openBrowser(link);
 }
 
 /** Use one account snapshot and the same session reconciliation for the board views. */
@@ -2557,11 +2567,18 @@ async function recall(opts) {
   }
   if (!results.length) return console.log("Nothing remembered about that yet.");
   const display = local ? (await import("./local-search.js")).searchableContent : text => text;
+  const links = opts.graph ? (await import("./coding-graph.js")).currentCodingLinks : null;
   const annotated = local ? (await import("./memory-staleness.js")).markStale({results}, project).results : results;
   for (const m of annotated) {
     const date = String(m.event_date || m.created_at || "").slice(0, 10) || "undated";
     const id = m.id ?? m.memory_id;
     console.log(`${opts.ids && id ? id + "  " : ""}${date}  ${display(m.content)}`);
+    if (links && id) {
+      for (const edge of links(m, query)) {
+        console.log(ui.c.dim("  ↳ " + edge.from + " → " + edge.relation + " → " + edge.to +
+          " · memory " + terminalLabel(id) + " · line " + edge.line));
+      }
+    }
     if (local && m.contradiction) {
       const { relative, content, id: source } = m.contradiction;
       if (opts.why && source) console.log(ui.c.dim("  ↳ Conflicting memory " + terminalLabel(source)));
@@ -2933,6 +2950,7 @@ async function runCommand(opts) {
     case "remember": return remember(opts);
     case "recall": return recall(opts);
     case "board":
+      if (opts.webAction && !opts.web) throw Error("Use memro board --web " + opts.webAction);
       if (opts.args.length) {
         if (opts.web || opts.why) throw Error("Choose --queue, --web or --why.");
         if (!opts.args.includes("--repo")) throw new Error("Use memro board --queue <owner/repo>.");
@@ -2941,7 +2959,7 @@ async function runCommand(opts) {
       }
       if (opts.web && opts.why) throw Error("Choose either --web or --why.");
       if (opts.why) return agents(opts);
-      if (opts.web) return webBoard();
+      if (opts.web) return webBoard(opts.webAction);
       if (!interactive()) return agents(opts);
       if (offline() && !otherServer(opts, loadCredentials())) {
         const { terminalBoard } = await import("./terminal-board.js");

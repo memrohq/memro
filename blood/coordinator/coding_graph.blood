@@ -1,0 +1,78 @@
+// Copyright 2027 Memro (https://memro.co), subal@memro.co
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+namespace coordinator
+
+// One explicit assertion per line, projected only from visible notes.
+// Keep the grammar in sync with cli/src/coding-graph.js.
+priv fn graph_name(name: str) -> bool {
+    if name == "Claude Code" || name == "GitHub Actions" { return true }
+    if name.is_empty() || name.len() > 120 || name.ends_with("/") || name.ends_with(".") { return false }
+    if (std.text.find(name,"..") ?? name.len()) < name.len() { return false }
+    let lower = std.text.ascii_lower_str(name)
+    for word in ["it","they","he","she","we","i","this","that","someone","nobody","none","never","not","who","what","unknown"] {
+        if lower == word { return false }
+    }
+    let issue = name.starts_with("#")
+    if issue && name.len() < 2 { return false }
+    let first = true
+    for c in name.chars() {
+        let digit = c >= 48 && c <= 57
+        if issue {
+            if !first && !digit { return false }
+        } else if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 ||
+                    (!first && (digit || c == 45 || c == 46 || c == 47))) { return false }
+        first = false
+    }
+    true
+}
+
+priv fn current_coding_links(hit: Map<str,std.json.Value>, now: u64, historical: bool) -> Vec<Map<str,str>> {
+    if historical || !current_note(hit,now) || !field(hit,"merged_into").is_empty() { return [] }
+    coding_links(field(hit,"content"))
+}
+
+priv fn coding_links(content: str) -> Vec<Map<str,str>> {
+    let links: Vec<Map<str,str>> = []
+    if (std.text.find(content,"```") ?? content.len()) < content.len() || (std.text.find(content,"~~~") ?? content.len()) < content.len() { return links }
+    let rules: Vec<(str,str,bool)> = [
+        (" depends on ","depends_on",false),
+        (" uses ","uses",false),
+        (" implements ","implements",false),
+        (" implemented by ","implemented_by",false),
+        (" implemented ","implemented_by",true),
+        (" replaces ","replaces",false),
+        (" contradicts ","contradicts",false),
+        (" decided by ","decided_by",false),
+        (" decided to use ","decided_by",true),
+        (" assigned to ","assigned_to",false),
+        (" tested by ","tested_by",false),
+        (" affects ","affects",false),
+    ]
+    let n = 0u64
+    for raw in content.split("\n") {
+        n += 1
+        if n > 64 || links.len() >= 8 { break }
+        let line = raw.trim()
+        if line.ends_with(".") { line = line[0..line.len()-1].clone() }
+        if line.len() > 280 { continue }
+        let ascii = true
+        for c in line.chars() { if c < 32 || c > 126 { ascii = false; break } }
+        if !ascii { continue }
+        let lower = std.text.ascii_lower_str(line)
+        for rule in rules {
+            let at = std.text.find(lower,rule.0) ?? continue
+            let a = line[0..at].clone()
+            let b = line[at+rule.0.len()..line.len()].clone()
+            if !graph_name(a) || !graph_name(b) || a == b { continue }
+            let edge: Map<str,str> = Map.new()
+            edge.insert("from",if rule.2 { b.clone() } else { a.clone() })
+            edge.insert("to",if rule.2 { a.clone() } else { b.clone() })
+            edge.insert("relation",rule.1.clone())
+            edge.insert("line","$n")
+            links.push(move edge)
+            break
+        }
+    }
+    links
+}

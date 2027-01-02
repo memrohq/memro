@@ -122,6 +122,63 @@ for (const [name,binary] of engines) test(name + " offline dashboard is scoped, 
   assert.equal(JSON.parse(recent.text).results.length,2);
   const outside = JSON.parse((await request(mint,token,{project_id:""})).text).ticket;
   assert.equal(JSON.parse((await request(view,outside,query)).text).results.length,1);
+  const second = JSON.parse((await request(mint,token,scope)).text).ticket;
+  const ping = key => request(view,key,{session:"check"});
+  assert.equal((await request(view,ticket,{session:"close",query:""})).code,400);
+  assert.equal((await request(mint,ticket,{revoke_project:"shop"})).code,401);
+  assert.equal((await request(view,ticket,{session:"close"})).code,200);
+  assert.equal((await ping(ticket)).code,401);
+  assert.equal((await ping(second)).code,200);
+  assert.equal((await request(mint,token,{revoke_project:"shop"},foreign)).code,403);
+  assert.equal((await request(mint,token,{revoke_project:"shop"})).code,200);
+  assert.equal((await ping(second)).code,401);
+  assert.equal((await ping(outside)).code,200);
+  assert.equal((await request("/coordination/active", token)).code,200);
+  const reopened = JSON.parse((await request(mint,token,scope)).text).ticket;
+  assert.equal((await ping(reopened)).code,200);
+});
+
+for (const [name,binary] of engines) test(name + " graph is opt-in and cites only the project's visible notes", async t => {
+  const { port, token } = await start(t, binary);
+  const request = client(port);
+  const view = "/dashboard/view", query = "Checkout";
+  const content = "Claude Code implemented Checkout.\nCheckout depends on src/Pay.ts.\n" +
+    "Checkout might use Legacy\nCheckout assigned to Codex\nCheckout uses X and Y\n#92 affects Checkout.";
+  const put = async (project_id, text) => {
+    const response = await request("/memory", token, { project_id, content: text });
+    assert.equal(response.code, 200);
+    return JSON.parse(response.text).id;
+  };
+  const id = await put("shop", content);
+  await put("other", "Checkout uses PrivateCanary");
+  const {ticket} = JSON.parse((await request("/dashboard/ticket",token,{project_id:"shop"})).text);
+  const before = JSON.parse((await request(view,ticket,{query})).text);
+  assert.equal(before.results.length, 1);
+  assert.equal(before.results[0].links, undefined);
+  assert.equal((await request(view,ticket,{graph_query:query, context_query:query})).code, 400);
+  assert.equal((await request(view,token,{graph_query:query})).code, 401);
+  const response = await request(view,ticket,{graph_query:query});
+  assert.equal(response.code, 200);
+  assert.doesNotMatch(response.text,/PrivateCanary/);
+  const page = JSON.parse(response.text);
+  assert.equal(page.results.length, 1);
+  assert.equal(page.results[0].id, id);
+  assert.deepEqual(page.results[0].links, [
+    {from:"Checkout", relation:"implemented_by", to:"Claude Code", line:"1"},
+    {from:"Checkout", relation:"depends_on", to:"src/Pay.ts", line:"2"},
+    {from:"Checkout", relation:"assigned_to", to:"Codex", line:"4"},
+    {from:"#92", relation:"affects", to:"Checkout", line:"6"},
+  ]);
+  assert.deepEqual(page.claims, []);
+  assert.deepEqual(JSON.parse((await request(view,ticket,{query})).text).results, before.results);
+  // A prior-choice query can intentionally return a superseded source
+  // without a status field. Its links must not look current.
+  await put("shop", "Replaces " + id + ": Checkout uses NewGateway.");
+  const history = await request(view,ticket,{graph_query:"What did we use before for Checkout?"});
+  assert.equal(history.code, 200);
+  const previous = JSON.parse(history.text).results;
+  assert.equal(previous[0].id, id);
+  assert.deepEqual(previous[0].links, []);
 });
 
 for (const [name,binary] of engines) test(name + " board previews only context full MCP would send", async t => {
@@ -211,9 +268,18 @@ test("terminal explanations use actual matching terms and don't change ordinary 
   assert.match(await run("recall", "--why", "checkout"), /matched checkout.*similarity.*score/);
   assert.match(await run("recall", "--why", "--token-budget", "16", "checkout"), /1 omitted/);
   assert.doesNotMatch(await run("recall", "checkout"), /matched checkout/);
+  await request("/memory", token, { content: "Cart depends on Billing." });
+  assert.match(await run("recall", "--graph", "Cart"), /Cart → depends_on → Billing · memory .+ · line 1/);
+  assert.doesNotMatch(await run("recall", "Cart"), /depends_on/);
+  assert.doesNotMatch(await run("recall", "--graph", "--token-budget", "16", "Cart"), /depends_on/);
   const link = await run("board", "--web");
   assert.ok(link.includes("http://127.0.0.1:" + port + "/dashboard#"));
   assert.ok(!link.includes(token));
+  const ticket = link.trim().split("#").at(-1);
+  assert.match(await run("board","--web","--stop"),/revoked/);
+  assert.equal((await request("/dashboard/view",ticket,{query:""})).code,401);
+  assert.match(await run("recall","checkout"),/Checkout previews/);
+  await assert.rejects(run("board","--stop"),/--web/);
 });
 
 test("ticket expiration and malformed input never expose the underlying coordinator", async t => {
@@ -233,6 +299,51 @@ test("ticket expiration and malformed input never expose the underlying coordina
   assert.equal((await request("/dashboard/view", ticket, { query: "", project_id: "other" })).code,400);
   now += 900000;
   assert.equal((await request("/dashboard/view", ticket, { query: "" })).code,401);
+});
+
+for (const [name,binary] of engines) test(name + " agent-supplied source and link travel together through local MCP", async t => {
+  const { port, token } = await start(t, binary);
+  const request = client(port);
+  const home = process.env.MEMRO_HOME;
+  const args = binary ? ["--mcp"] : ["--input-type=module","-e",
+    'import { serveMCP } from ' + JSON.stringify(new URL("../src/mcp-local.js", import.meta.url).href) + '; await serveMCP()'];
+  const content = "Source: src/cart.ts:42 at abc123";
+  const relationship = "Cart depends on Billing.";
+  const inputs = [
+    { content, relationship },
+    { content: "No provenance", relationship },
+    { content, relationship: "Cart depends on Billing or Orders." },
+    { content, relationship: "Cart assigned to Codex." },
+    { content, relationship: "Cart replaces Orders." },
+    { content, relationship: "Cart depends on Cart." },
+    { content, relationship: relationship + "\nCart uses Tax." },
+    { content: "Source: " + "a".repeat(9990), relationship },
+    { content: "Source: token=synthetic12345", relationship },
+    { content: "Source: ```", relationship },
+  ];
+  const messages = [{ method:"tools/list" }, ...inputs.map(fields => ({ method:"tools/call",
+    params:{ name:"remember", arguments:{ ...fields, project_id:"shop",holder_session:"codex:1234abcd" } } }))];
+  const lines = await new Promise((resolve,reject) => {
+    const child = execFile(binary || process.execPath,args,{ cwd:home, timeout:12000, env:{
+      HOME:home, USERPROFILE:home, MEMRO_HOME:home, MEMRO_LOCAL_PORT:String(port), MEMRO_KEYCHAIN:"off",
+      PATH:"", SystemRoot:process.env.SystemRoot,
+    } }, (err,out) => err ? reject(err) : resolve(out));
+    child.stdin.end(messages.map((m,id)=>JSON.stringify({jsonrpc:"2.0",id,...m})).join("\n")+"\n");
+  });
+  const [list, ok, ...bad] = lines.trim().split("\n").map(s => JSON.parse(s).result);
+  assert.equal(list.tools[0].inputSchema.properties.relationship.maxLength,280);
+  const id = JSON.parse(ok.content[0].text).id;
+  assert.ok(id);
+  assert.equal(bad.length,inputs.length-1);
+  for (const failed of bad) assert.equal(failed.isError,true);
+  const { ticket } = JSON.parse((await request("/dashboard/ticket",token,{project_id:"shop"})).text);
+  const view = JSON.parse((await request("/dashboard/view",ticket,{graph_query:""})).text);
+  assert.equal(view.results.length,1);
+  assert.equal(view.results[0].id,id);
+  assert.equal(view.results[0].content,content+"\n"+relationship);
+  assert.equal(view.results[0].saved_by,"codex:1234abcd");
+  assert.deepEqual(view.results[0].links,[{from:"Cart",to:"Billing",relation:"depends_on",line:"2"}]);
+  assert.deepEqual(view.claims,[]);
 });
 
 for (const [name,binary] of engines) test(name + " claim_task and get_active_work name the same live holder", async t => {

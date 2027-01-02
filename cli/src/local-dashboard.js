@@ -3,6 +3,7 @@
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { currentCodingLinks } from "./coding-graph.js";
 
 function shell() {
   // The script and stylesheet are fixed at build time. No note, session,
@@ -55,7 +56,12 @@ export function dashboard({ token, machine, memory, boardClaims, now = Date.now 
     if (req.url === "/dashboard/ticket") {
       if (origin !== undefined || site !== undefined) return send(403, "Forbidden");
       if (authorization !== "Bearer " + token) return send(401, "Unauthorized");
-      const project = (await readField(req, ["project_id"], 200))?.project_id;
+      const command = await readField(req, ["project_id", "revoke_project"], 200);
+      if (command?.revoke_project !== undefined) {
+        for (const [key, scope] of tickets) if (scope.project === command.revoke_project) tickets.delete(key);
+        return send(200, { revoked: true });
+      }
+      const project = command?.project_id;
       if (project === undefined) return send(400, "Expected project_id");
       if (tickets.size >= 32) tickets.delete(tickets.keys().next().value);
       const ticket = randomBytes(32).toString("hex");
@@ -65,21 +71,31 @@ export function dashboard({ token, machine, memory, boardClaims, now = Date.now 
     if (req.url !== "/dashboard/view") return send(404, "Not found");
     const scope = tickets.get(authorization);
     if (!scope) return send(401, "Expired or invalid link");
-    const input = await readField(req, ["query", "context_query"], 500);
+    const input = await readField(req, ["query", "context_query", "graph_query", "session"], 500);
     if (!input) return send(400, "Expected query");
+    if (scope.until <= now() || !tickets.has(authorization)) return send(401, "Expired link");
+    if (input.session !== undefined) {
+      if (input.session === "close") tickets.delete(authorization);
+      else if (input.session !== "check") return send(400, "Unknown action");
+      return send(200, { ok: true });
+    }
     if (input.context_query !== undefined) {
       const [, { context }] = memory.context({ project_id: scope.project, query: input.context_query.trim() }, true);
       if (scope.until <= now() || !tickets.has(authorization)) return send(401, "Expired link");
       return send(200, { machine_id: machine, claims: boardClaims(), results: [], context });
     }
-    const { query } = input;
+    const query = input.graph_query ?? input.query;
     const [status, found] = await memory.search({ project_id: scope.project || randomUUID(),
-      query: query.trim(), limit: "10", recent: !query.trim(), explain: "true" });
+      query: query.trim(), limit: input.graph_query !== undefined ? "50" : "10", recent: !query.trim(), explain: "true" });
     if (status !== 200) return send(status, "Search unavailable");
     if (scope.until <= now() || !tickets.has(authorization)) return send(401, "Expired link");
     const results = found.results.filter(m => !m.project_id || m.project_id === scope.project)
-      .map(({ id, content, project_id, saved_by, created_at, similarity, score, matched = [] }) =>
-        ({ id, content, project_id, saved_by, created_at, similarity, score, matched }));
+      .map(note => {
+        const { id, content, project_id, saved_by, created_at, similarity, score, matched = [] } = note;
+        const row = { id, content, project_id, saved_by, created_at, similarity, score, matched };
+        if (input.graph_query !== undefined) row.links = currentCodingLinks(note, query, now());
+        return row;
+      });
     return send(200, { machine_id: machine, claims: boardClaims(), results, search_mode: found.search_mode || "keyword" });
   };
 }

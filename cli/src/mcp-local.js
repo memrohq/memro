@@ -30,6 +30,7 @@ const tool = (name, description, properties, required = []) => ({
 });
 const tools = [
   tool("remember", "Save a fact on this machine for later sessions.", {
+    relationship: { ...string, maxLength: 280, description: "Optional explicit fact from the user or verified code, e.g. Checkout depends on billing.ts. Use content like Source: src/checkout.ts:42 or Source: user decision with date. Omit guesses, secrets and live claims." },
     content: { ...string, maxLength: memoryMaxChars }, save_id, type: { ...string, maxLength: 40 }, project_id, holder_session,
   }, ["content"]),
   tool("recall", "Find local memories by keyword and, when configured, by meaning.", {
@@ -190,7 +191,24 @@ async function call(name, args, session, available) {
   const project_id = args.project_id || projectOf();
   if (name === "remember") {
     const label = args.holder_session && !args.holder_session.startsWith("mcp:") ? args.holder_session : session;
-    return request("/memory", { content: args.content, save_id: args.save_id, memory_type: args.type, project_id, saved_by: label, session_id: conversationID(label) });
+    let content = args.content;
+    if (args.relationship !== undefined) {
+      const { codingLinks } = await import("./coding-graph.js");
+      const { hasSecret } = await import("./memory-secrets.js");
+      // One source, one assertion, one save receipt. Do not let a model
+      // turn proposed evidence into a correction or a live assignment.
+      const link = args.relationship;
+      const combined = content + "\n" + link;
+      const edges = codingLinks(combined);
+      if (/[\r\n]/.test(link) || /[\r\n]/.test(content) || hasSecret(combined) ||
+          !content.trim().startsWith("Source: ") || [...combined].length > memoryMaxChars ||
+          edges.length !== 1 || edges[0].line !== "2" ||
+          ["assigned_to","replaces","contradicts"].includes(edges[0].relation)) {
+        throw Error("Invalid relationship");
+      }
+      content = combined;
+    }
+    return request("/memory", { content, save_id: args.save_id, memory_type: args.type, project_id, saved_by: label, session_id: conversationID(label) });
   }
   // An empty project means all projects at the coordinator. When launched
   // outside a project, ask for global results only.

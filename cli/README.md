@@ -160,12 +160,26 @@ Both clients also reconcile the active snapshot about once a second for
 file and inbox changes. Brief changes between snapshots can be missed.
 The account board retains its live stream and task controls.
 
-In offline mode, run `memro board --web` from a project. Open the printed
-private link on the same computer. It shows live agent sessions and file
-claims across the machine, plus up to ten current memories from this project
-and global notes. Outside a project only global notes appear. Use Refresh to
-update the view. Search shows normalized matching terms and the reported
-similarity. Similarity is a retrieval signal, not a probability of truth.
+From a project in offline mode, run `memro board --web --open` to launch
+the local dashboard. Use `memro board --web` for a private link without
+opening the browser. Standalone Blood prints the link. No account or
+second server is needed. The browser contacts only the local coordinator.
+
+- **Graph** shows up to 50 recent or matching notes. Select a node to see
+  its sources, recorded relationships and source lines. Use arrow keys
+  to pan, + and - to zoom, and Escape to clear a selection. Project and
+  global names stay separate. Outside a project only global notes appear.
+- **Memories** shows normalized matching terms, source IDs and similarity.
+  Similarity measures retrieval relevance, not the truth of the note.
+- **Timeline** sorts results by saved date. Pick a date to see what applied
+  then. **Context** previews the optional local MCP selection policy.
+- Expand **Agents and file claims** for the current machine. Refresh for
+  a new snapshot. A recorded assignment never creates a live claim.
+
+**End session** closes that link. `memro board --web --stop` revokes all
+links for the current project without stopping the coordinator. Open pages
+check their ticket every 15 seconds while active. Older links cannot
+fetch further data. A fresh command can issue a new link.
 
 The read-only link expires in 15 minutes or when the coordinator restarts.
 Keep it private. The page clears the fragment from the address bar and makes
@@ -185,6 +199,53 @@ If the marker cannot be written, Memro uses a local identifier based on
 the checkout and its Git metadata. Older notes saved without any project
 remain global because they contain no reliable record of their original
 repo. Save a project-specific copy from inside its repository if needed.
+
+### Inspect connections in recall
+
+Run `memro recall --graph Checkout` to show relationships and source lines
+in the returned notes. With `memro board --web`, open **Graph**. Select a name to filter its links within that project or
+global scope. Open the source to check the wording.
+
+For example, save these as separate lines in a note.
+
+```text
+Claude Code implemented Checkout.
+Checkout depends on src/billing.ts.
+Checkout tested by tests/checkout.ts.
+```
+
+The parser accepts a single explicit statement per line with a simple name,
+path or issue number at each end. It recognizes uses, depends on, implements,
+implemented by, implemented, replaces, contradicts, decided by, decided to use,
+assigned to, tested by and affects. It skips fenced notes and ambiguous prose.
+Historical queries show the source notes without current links in the terminal.
+It examines the first 64 lines and returns at most eight links per note.
+These are recorded statements. Check the live board for current ownership.
+No extra model or database is required. Normal ranking and hook behavior stay
+unchanged.
+
+### Let a connected agent record a relationship
+
+The full offline MCP `remember` tool accepts an optional `relationship`
+along with a one-line source. The agent already working on the task can
+supply both in a single save without calling a separate extractor.
+
+```json
+{
+  "content": "Source: src/checkout.ts:42 at abc123",
+  "relationship": "Checkout depends on billing.ts."
+}
+```
+
+Use a verified file reference or dated user decision after checking recall.
+Keep one fact per call. Leave out private material and guesses. Memro stores
+two lines under one memory ID. It checks syntax and keeps the saving agent
+label, but cannot prove a source citation is truthful. An assertion cannot
+change a claim, resolve a contradiction or replace an older decision via
+this field. Lite clients retain the original schema. The coding agent decides
+whether to use the field and its usual inference and privacy settings apply.
+
+### Sources and history
 
 To check where an answer came from, run `memro recall --sources "topic"`.
 Add `--ids` to see memory IDs alongside the available writer and session

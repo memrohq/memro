@@ -109,7 +109,7 @@ const prose = query => /\s/.test(query) && !/[\\/]/.test(query)
 // Match the server's day precision (the end of the UTC day). Leave dates
 // in paths, ranges and malformed requests alone. Date.parse normalizes
 // e.g. February 30, so verify the calendar date after parsing.
-function historicalQuery(query) {
+export function historicalQuery(query) {
   if (!prose(query)) return;
   const prior = /^what did (?:we|i|you) use before(?: (?:for|in|on) (.+?))?[?.!]*$/i.exec(query.trim());
   if (prior && !/\d{4}-\d{2}-\d{2}/.test(query)) return { prior: true, topic: prior[1] || "" };
