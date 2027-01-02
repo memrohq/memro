@@ -14,7 +14,7 @@ const source = fileURLToPath(new URL("../coordinator/", import.meta.url));
 // The compiler restricts application code. Review the small exception separately:
 // the raw socket providers, fixed Git history command, self-only tour launcher, entry point and pinned HTTP and terminal packages.
 const reviewed = {
-  "loopback.blood": "639ef0db78ca246d2f1f1d9c9736520c3272ebb56f68f736b698618ede0d9ad1",
+  "loopback.blood": "ffcae6f7e965b434d2b4a4145abf7d0fcb28c47fdebd3fa9460347488f217cf1",
   "tour_host.blood": "e2684cc43970762d202aaaacd1813250a51b95a5297890d6da3badcbb53390cc",
   "package.blood": "e9828a87028e17e000ece4d8263f35e11708a8892c4c86c518eb3ca72d852b4d",
   "package.lock": "b843720473f57df3a2346e260a7a0720fa5c93b1f9e0a230a24f36048bb2c57b",

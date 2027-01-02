@@ -317,7 +317,7 @@ function lifecycleStatus({ v, state, state_since, event_at_ms, tool, machine, pl
     ...(parent_session ? { parent_session } : {}) };
 }
 
-export function createCoordinator({ now = () => Date.now(), shareIntents = true, initial = {}, handoffRetentionDays, onChange = () => {}, onMessages = () => {}, isProcessAlive = (pid) => {
+export function createCoordinator({ now = () => Date.now(), machine = "", shareIntents = true, initial = {}, handoffRetentionDays, onChange = () => {}, onMessages = () => {}, isProcessAlive = (pid) => {
   try { process.kill(pid, 0); return true; } catch (err) { return err.code !== "ESRCH"; }
 } } = {}) {
   const leases = new Map(); // resource → lease
@@ -409,19 +409,25 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
     if (note) appendNote(resource, note);
   }
   const exited = l => l.resource.startsWith("agents/") && l.status?.state === "working" && l.pid > 0 && !isProcessAlive(l.pid);
+  const hostname = os.hostname().toLowerCase();
+  // Only the live presence lease can name a holder. A file's own status,
+  // intent, synced presence and released session history are not evidence.
+  const shortLabel = text => typeof text === "string" && text.length <= 64 &&
+    !/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(text) ? text.trim() : "";
+  function holderOf(session, at, withMachine = true) {
+    const agent = leases.get("agents/" + session);
+    if (!agent || agent.session !== session || agent.expires <= at || exited(agent)) return "Local agent";
+    const tool = shortLabel(agent.status?.tool);
+    if (!tool) return "Local agent";
+    const host = withMachine && shortLabel(agent.status?.machine);
+    return host && host !== machine && host.toLowerCase() !== hostname ? tool + " on " + host : tool;
+  }
   // A read-only ticket must never trigger live(), cleanup or a snapshot write.
   const boardClaims = () => {
     const at = now();
     const rows = [...leases.values()].filter(l => l.expires > at && !exited(l));
-    const tools = new Map();
-    for (const { resource, session, status } of rows) {
-      const tool = status?.tool;
-      if (resource === "agents/" + session && typeof tool === "string" && tool.trim() && tool.length <= 64) {
-        tools.set(session, tool.trim());
-      }
-    }
     return rows.map(({ resource, session, expires }) => ({
-      resource, session_id: session, holder: tools.get(session) || "Local agent", expires_at: iso(expires),
+      resource, session_id: session, holder: holderOf(session, at, false), expires_at: iso(expires),
     }));
   };
   const live = () => {
@@ -496,7 +502,7 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
         addEvents({ events: [{ session, tool: "claim", outcome: "deny", resource, holder: held.session, repo_id: repoID }] });
       }
       return [200, {
-        granted: false, holder: "local", holder_session: held.session, intent: held.intent, expires_at: iso(held.expires),
+        granted: false, holder: holderOf(held.session, t), holder_session: held.session, intent: held.intent, expires_at: iso(held.expires),
         ...(held.resource !== resource ? { holder_resource: held.resource } : {}),
       }];
     }
@@ -582,7 +588,8 @@ export function createCoordinator({ now = () => Date.now(), shareIntents = true,
   function active({ session_id: reader } = {}) {
     expireNotes();
     trimHistory();
-    const local = live().map((l) => ({ ...asClaim(l), repo_id: l.repo_id || "", sync_mode: syncMode }));
+    const at = now();
+    const local = live().map((l) => ({ ...asClaim(l), holder: holderOf(l.session, at), repo_id: l.repo_id || "", sync_mode: syncMode }));
     const finished = history.filter(h => !h.resumed).map((h) => ({ lease_id: h.lease_id, agent: "local", resource: h.resource, reason: h.intent, session_id: h.session,
       created_at: h.since, heartbeat_at: h.released_at, released_at: h.released_at, repo_id: h.repo_id, sync_mode: h.sync_mode, status: h.status }));
     const others = remote.presence.map(presenceClaim);
@@ -838,6 +845,7 @@ async function serveLocked(unlock, { port = DEFAULT_PORT, cloud = cloudConfig(),
   const settledMessageWakes = new Map();
   let messageWakeBusy = false;
   const c = createCoordinator({
+    machine,
     shareIntents: settings.share_intents !== false,
     initial: saved,
     handoffRetentionDays: settings.handoff_retention_days,

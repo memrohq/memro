@@ -4,7 +4,7 @@
 namespace coordinator
 
 priv struct StoreHost {
-    dir: str, token: str, machine: str, days: u64, pid: u64, bound: u64,
+    dir: str, token: str, machine: str, hostname: str, days: u64, pid: u64, bound: u64,
     memory: std.sync.Shared<std.sync.Mutex<Memory>>,
     inbox: std.sync.Shared<std.sync.Mutex<Inbox>>,
     tickets: std.sync.Shared<std.sync.Mutex<BoardTickets>>,
@@ -105,9 +105,9 @@ priv fn respond(host: StoreHost, req: http.Request) -> http.Response needs { std
     }
     if id == 5 {
         let intents = std.sync.Shared.with_mutex(host.inbox, { mut q => live_intents(mut q,now) })
-        return coordinate(host.dir,id,body,now,host.days,intents)
+        return coordinate(host.dir,id,body,now,host.days,host.machine,host.hostname,intents)
     }
-    coordinate(dir, id, body, now, days)
+    coordinate(dir, id, body, now, days, host.machine, host.hostname)
 }
 
 // Dispatch only holds the two local services. Coordinator startup cannot

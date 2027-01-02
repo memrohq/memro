@@ -5,6 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import http from "node:http";
 import { execFile, spawn, spawnSync } from "../src/child.js";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -27,6 +28,7 @@ async function start(t, binary) {
     node = await serve({ port: 0, cloud: null });
     return node;
   }
+  // Standalone launchers such as launchd supply neither HOSTNAME nor COMPUTERNAME.
   const env = { PATH: "", SystemRoot: process.env.SystemRoot,
     HOME: home, USERPROFILE: home, MEMRO_HOME: home, MEMRO_LOCAL_PORT: "0" };
   assert.equal(spawnSync(binary, ["--init"], { cwd: home, env, timeout: 10000 }).status, 0);
@@ -231,4 +233,50 @@ test("ticket expiration and malformed input never expose the underlying coordina
   assert.equal((await request("/dashboard/view", ticket, { query: "", project_id: "other" })).code,400);
   now += 900000;
   assert.equal((await request("/dashboard/view", ticket, { query: "" })).code,401);
+});
+
+for (const [name,binary] of engines) test(name + " claim_task and get_active_work name the same live holder", async t => {
+  const { port, token } = await start(t, binary);
+  const request = client(port);
+  const home = process.env.MEMRO_HOME;
+  const owner = "codex:owner", file = "shop/item.js";
+  const claim = async (resource, status) => {
+    const result = await request("/coordination/claim", token, { session_id:owner, resource, status });
+    assert.ok(JSON.parse(result.text).granted);
+  };
+  // The file can precede the presence lease. Its own status cannot name the holder.
+  await claim(file, { tool:"wrong" });
+  const check = async expected => {
+    const calls = [
+      ["claim_task", { resource:file, intent:"Review", holder_session:"codex:reviewer" }],
+      ["get_active_work", {}],
+    ].map(([name,args],id) => JSON.stringify({ jsonrpc:"2.0", id, method:"tools/call", params:{ name, arguments:args } }));
+    const args = binary ? ["--mcp"] : ["--input-type=module","-e",
+      'import { serveMCP } from ' + JSON.stringify(new URL("../src/mcp-local.js", import.meta.url).href) + '; await serveMCP()'];
+    const text = await new Promise((resolve,reject) => {
+      const child = execFile(binary || process.execPath,args,{ cwd:home, timeout:10000, env:{
+        HOME:home, USERPROFILE:home, MEMRO_HOME:home, MEMRO_LOCAL_PORT:String(port), MEMRO_KEYCHAIN:"off",
+        PATH:"", SystemRoot:process.env.SystemRoot,
+      } }, (err,out) => err ? reject(err) : resolve(out));
+      child.stdin.end(calls.join("\n")+"\n");
+    });
+    const [denied,active] = text.trim().split("\n").map(line => JSON.parse(JSON.parse(line).result.content[0].text));
+    assert.equal(denied.granted,false);
+    assert.equal(denied.holder_session,owner);
+    assert.equal(denied.holder,expected);
+    const held = active.claims.find(c => c.resource === file);
+    assert.equal(held.holder,expected);
+    assert.equal(held.session_id,owner);
+    assert.equal(held.agent,"local");
+  };
+  await check("Local agent");
+  await claim("agents/"+owner, { tool:"  ", machine:"review-laptop.example" });
+  await check("Local agent");
+  await claim("agents/"+owner, { tool:"Codex", machine:os.hostname() });
+  await check("Codex");
+  await claim("agents/"+owner, { tool:"Codex", machine:"review-laptop.example" });
+  await check("Codex on review-laptop.example");
+  const release = await request("/coordination/release", token, { resource:"agents/"+owner, session_id:owner });
+  assert.ok(JSON.parse(release.text).released);
+  await check("Local agent");
 });
