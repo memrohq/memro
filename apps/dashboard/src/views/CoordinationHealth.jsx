@@ -5,7 +5,7 @@ import AgentSummary from "./AgentSummary";
 import { useEffect, useRef, useState } from "react";
 import { Panel } from "../components/ui";
 import { api } from "../lib/api";
-import { healthCharts, timelineUrl } from "../lib/coordination-health";
+import { fileOwners, healthCharts, timelineUrl } from "../lib/coordination-health";
 
 const format = n => n.toLocaleString(undefined, { maximumFractionDigits: 1 });
 
@@ -30,6 +30,38 @@ function Chart({ chart, dates }) {
       </details>
     </>}
   </div>;
+}
+
+// Fetch only when requested. Do not retain messages or claim descriptions.
+function FileOwners({ apiBase, auth, teamId }) {
+  const [snapshot, setSnapshot] = useState(null);
+  const [busy, setBusy] = useState(false);
+  async function load() {
+    setBusy(true);
+    try {
+      const headers = teamId ? { "X-Team-Id": teamId } : {};
+      const data = await api(apiBase, "/coordination/active", { auth, headers });
+      setSnapshot({ rows: fileOwners(data.claims || []), at: new Date().toLocaleTimeString() });
+    } catch {
+      setSnapshot({ error: true });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <section className="space-y-2">
+    <button type="button" className="btn-secondary" disabled={busy} onClick={load}>
+      {busy ? "Loading…" : snapshot ? "Refresh file owners" : "Show file owners"}
+    </button>
+    {snapshot?.error ? <p role="alert">Could not load file owners.</p> : snapshot && <>
+      <p className="text-xs text-muted" role="status">{snapshot.rows.length} file claims at {snapshot.at}</p>
+      <ul className="max-h-64 overflow-auto divide-y divide-line">{snapshot.rows.map((row, i) =>
+        <li key={i} className="py-2 break-all text-[13px]">
+          <strong>{row.path}</strong>
+          <p className="text-muted">{[row.agent, row.session, row.machine,
+            row.expiry ? "Expires " + new Date(row.expiry).toLocaleString() : "Expiry unavailable"].filter(Boolean).join(" · ")}</p>
+        </li>)}</ul>
+    </>}
+  </section>;
 }
 
 // The parent remounts the panel on scope changes. Never render the previous
@@ -79,6 +111,7 @@ export default function CoordinationHealth({ apiBase, auth, teamId, days, dates 
         {charts.map(chart => <Chart key={chart.id} chart={chart} dates={dates} />)}
       </div>
       <p className="text-xs text-muted">A quiet holder may still be working. An accepted overlap can be intentional. Hook timing appears when shared by a client.</p>
+      <FileOwners apiBase={apiBase} auth={auth} teamId={teamId} />
       <h3 className="font-medium text-sm">Last machine sync</h3>
       {!machines.length && <p className="text-xs text-muted">No sync recorded.</p>}
       {machines.map(m => <div key={m.machine_id} className="grid gap-2 sm:grid-cols-3 items-center text-xs">

@@ -1738,7 +1738,8 @@ async function agents(opts) {
     if (!files.length) return console.log("No active file claims.");
     for (const c of files) {
       const machine = claimMachine(c) || (offline() ? os.hostname() : "unknown machine");
-      const detail = [c.resource, c.session_id || c.agent, machine, "expires " + (c.expires_at || "unknown")];
+      const detail = [c.resource, c.agent !== c.session_id && c.agent, c.session_id, machine,
+        "expires " + (c.expires_at || "unknown")].filter(Boolean);
       console.log(detail.map(terminalLabel).join("  ·  "));
     }
     return;
@@ -2560,7 +2561,7 @@ async function recall(opts) {
   const local = localMemory && !key;
   const project = localMemory ? projectOf() : repoIdentity(process.cwd());
   const scope = project || (localMemory ? randomUUID() : "");
-  const res = await request(api, `/search?${new URLSearchParams({ query, limit: "10", ...(scope && { project_id: scope }), ...(opts.why && local && { explain: "true" }) })}`, { key });
+  const res = await request(api, `/search?${new URLSearchParams({ query, limit: "10", ...(scope && { project_id: scope }), ...(opts.why && { explain: "true" }) })}`, { key });
   if (!res.ok) throw new Error(`Couldn't search: ${res.data?.message || res.data?.error || res.status}`);
   if (opts.why && local && res.data?.fallback) {
     console.log("Semantic recall fell back to keywords (" + terminalLabel(res.data.fallback) + ").");
@@ -2582,15 +2583,17 @@ async function recall(opts) {
     const id = m.id ?? m.memory_id;
     console.log(`${opts.ids && id ? id + "  " : ""}${date}  ${display(m.content)}`);
     if (local && m.contradiction) {
-      const { relative, content } = m.contradiction;
+      const { relative, content, id: source } = m.contradiction;
+      if (opts.why && source) console.log(ui.c.dim("  ↳ Conflicting memory " + terminalLabel(source)));
       console.log(ui.c.yellow("  ↳ Possible contradiction (" + relative + " save): ") + display(content));
     }
     if (opts.sources) console.log(ui.c.dim("  ↳ " + recallSource(m, local)));
     if (opts.why) {
       const match = m.matched?.length ? "matched " + m.matched.join(", ") : "";
-      const score = Number.isFinite(m.similarity) ? "similarity " + m.similarity.toFixed(2)
-        : Number.isFinite(m.score) ? "score " + m.score.toFixed(2) : "";
-      const reason = [m.project_id ? "project" : "global", res.data.search_mode, match, score].filter(Boolean);
+      const similarity = Number.isFinite(m.similarity) ? "similarity " + m.similarity.toFixed(2) : "";
+      const score = Number.isFinite(m.score) ? "score " + m.score.toFixed(3) : "";
+      const scope = m.project_id ? "project" : local ? "global" : m.project_scope || "scope unavailable";
+      const reason = [scope, res.data.search_mode || res.data.mode, match, similarity, score].filter(Boolean);
       console.log(ui.c.dim("  ↳ " + reason.map(terminalLabel).join(" · ")));
     }
     if (local && m.staleness?.label === "may be stale") {

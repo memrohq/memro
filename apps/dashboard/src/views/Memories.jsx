@@ -1,6 +1,7 @@
 // Copyright 2026 Memro (https://memro.co), subal@memro.co
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+import { searchReason } from "../lib/coordination-health";
 import SetupPrompt from "../components/SetupPrompt";
 import { useMemo, useState } from "react";
 import { Panel, Icon, TypePill, Empty, PageHeader, Segmented, Drawer, Skeleton, timeAgo, formatDate, MEMORY_TYPES, TYPE_INFO } from "../components/ui";
@@ -31,6 +32,7 @@ const MemoryRow = ({ m, onOpen, showScore, compact }) => {
           <span className={`text-[13.5px] leading-relaxed text-ink ${compact ? "block truncate" : "line-clamp-2"}`}>{preview(m.content)}</span>
           <span className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1.5 text-[12px] text-muted">
             <TypePill type={m.memory_type} />
+            {showScore && <span className="break-words min-w-0">Why · {searchReason(m)}</span>}
             {src.label && <span className="truncate max-w-[260px]">{src.label}</span>}
             {!compact && m.visibility && m.visibility !== "private" && (
               <span className="inline-flex items-center gap-1 capitalize"><Icon name="public" className="!text-[14px]" />{m.visibility}</span>
@@ -39,14 +41,7 @@ const MemoryRow = ({ m, onOpen, showScore, compact }) => {
         </span>
         <span className="flex flex-col items-end gap-1.5 shrink-0 pl-2">
           <span className="text-[12px] text-subtle whitespace-nowrap">{timeAgo(m.created_at)}</span>
-          {showScore && (
-            <span className="inline-flex items-center gap-2" title="Relevance">
-              <span className="h-1.5 w-14 rounded-full bg-panel overflow-hidden border border-line">
-                <span className="block h-full bg-accent rounded-full" style={{ width: `${Math.round((m.score || 0) * 100)}%` }} />
-              </span>
-              <span className="tabular text-[12px] text-muted w-8 text-right">{Math.round((m.score || 0) * 100)}%</span>
-            </span>
-          )}
+
         </span>
       </button>
     </li>

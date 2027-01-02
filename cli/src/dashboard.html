@@ -77,7 +77,7 @@ li p{white-space:pre-wrap}.owner{color:#4532b2;font-weight:600}.file{font:550 14
       const scope = note.project_id ? "Project" : "Global";
       const origin = [scope, note.saved_by, note.created_at?.slice(0,10)].filter(Boolean).join(" · ");
       const why = query ? [data.search_mode, note.matched.length ? "Matched " + note.matched.join(", ") : "No exact terms",
-        "Similarity " + Number(note.similarity).toFixed(2)].join(" · ") : "Recent memory";
+        "Similarity " + Number(note.similarity).toFixed(2), Number.isFinite(note.score) && "Score " + note.score.toFixed(3)].filter(Boolean).join(" · ") : "Recent memory";
       return item(line(note.content), line(origin, "detail"), line(why, "detail"));
     }));
     if (!data.results.length) get("results").append(item(line(query ? "No matching memories." : "No memories yet.", "detail")));

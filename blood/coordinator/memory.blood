@@ -258,6 +258,7 @@ priv fn recall(mem: Memory, ix: Index, args: Map<str, std.json.Value>, dir: str,
         if results.len() == limit { break }
         let hit = mem.rows[i].clone()
         if explain {
+            hit.insert("score",std.json.Value.from_f64(scores[i]))
             let found: Vec<str> = []
             let in_note: Set<str> = Set.new()
             for w in words_of(field(hit,"content"),hybrid) { let _ = in_note.insert(w.clone()) }

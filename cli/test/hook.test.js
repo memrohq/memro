@@ -2079,6 +2079,8 @@ test("an edit that breaks a rule in .memro/rules.md gets a warning, with or with
   const offline = await handle(breaks, null);
   assert.equal(offline.hookSpecificOutput.permissionDecision, undefined, "warn, never block");
   assert.ok(offline.hookSpecificOutput.additionalContext.includes(".memro/rules.md:3"));
+  const events = fs.readFileSync(path.join(HOME, ".memro", "hooks", "log.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.equal(events.find(event => event.outcome === "rule-warn")?.resource, ".memro/rules.md:3");
   assert.match(offline.hookSpecificOutput.additionalContext, /uses `Intl`, which a rule .* forbids:\n- Never use `Intl` in cart code/);
   assert.equal(await handle({ ...breaks, tool_input: { ...breaks.tool_input, new_string: "formatMoney(x)" } }, null), null);
 
@@ -2396,7 +2398,7 @@ test("memory: retry failed searches and show a cross-file note once unless its t
   });
   const read = async (file) => (await handle(edit(inRepo(file)), cfg))?.hookSpecificOutput?.additionalContext || "";
   assert.doesNotMatch(await read("x.js"), /cents/);
-  assert.match(await read("x.js"), /cents/);
+  assert.match(await read("x.js"), /cents \(memory one\)/);
   assert.doesNotMatch(await read("y.js"), /cents/);
   assert.match(await read("z.js"), /bytes/);
   assert.equal(tries, 4);

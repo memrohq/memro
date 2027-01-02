@@ -229,7 +229,7 @@ priv fn mcp(root: str, project: str, lite: bool) -> u8 needs { std.sys.Env, std.
 
 // Only explicit file edits in a dedicated workspace. Reject paths we
 // cannot map to the same resource as the standard hook.
-priv fn edit(root: str, input: [u8], workspace: str, repo: str) -> bool needs { std.sys.Fs, LocalClient, std.sys.Random } {
+priv fn edit(root: str, input: [u8], workspace: str, repo: str, mut blocked: str) -> bool needs { std.sys.Fs, LocalClient, std.sys.Random } {
     let row = std.json.decode_bytes<Map<str,std.json.Value>>(input) ?? return false
     let tool = field(row,"tool_name")
     if field(row,"hook_event_name") != "PreToolUse" || (tool != "Write" && tool != "Edit" && tool != "MultiEdit") { return false }
@@ -251,5 +251,14 @@ priv fn edit(root: str, input: [u8], workspace: str, repo: str) -> bool needs { 
     body.insert("resource",string(resource))
     let server = endpoint(root) ?? return false
     let result = dispatch(server,"claim_task",body,"claude-code:$short","")
-    (result.get("granted") ?? .Null) == .Bool(true)
+    if (result.get("granted") ?? .Null) == .Bool(true) { return true }
+    let holder = label(note_field(result,"holder_session"))
+    if !holder.is_empty() {
+        let path = label(note_field(result,"holder_resource"))
+        let held = if path.is_empty() { label(resource) } else { path }
+        let until = label(note_field(result,"expires_at"))
+        blocked = "Memro: $holder holds $held on this machine."
+        if !until.is_empty() { blocked.push(" Lease expires $until.") }
+    }
+    false
 }

@@ -24,7 +24,7 @@ export default function Search({ initialQuery = "", onSearch, onDelete, onCopy }
     setBusy(true);
     setError("");
     try {
-      setResult(await onSearch(query.trim(), mode));
+      setResult({ ...await onSearch(query.trim(), mode), query: query.trim() });
     } catch (err) {
       setError(err.message);
     } finally {
@@ -72,7 +72,7 @@ export default function Search({ initialQuery = "", onSearch, onDelete, onCopy }
       {result ? (
         <Panel
           title={`${result.results.length} ${result.results.length === 1 ? "result" : "results"}`}
-          description={`“${query.trim()}”`}
+          description={`“${result.query}”`}
           bodyClass="p-0"
           action={<span className="h-6 px-2 rounded-md bg-panel border border-line text-[11.5px] text-muted inline-flex items-center gap-1.5 capitalize tabular">{result.mode} · {result.latency_ms} ms</span>}
         >
@@ -84,6 +84,7 @@ export default function Search({ initialQuery = "", onSearch, onDelete, onCopy }
             memories={result.results.map((r) => ({
               id: r.memory_id, content: r.content, memory_type: r.memory_type, score: r.score,
               created_at: r.created_at, asset_url: r.asset_url,
+              project_scope: r.project_scope, matched: r.matched, similarity: r.similarity,
             }))}
           />
         </Panel>

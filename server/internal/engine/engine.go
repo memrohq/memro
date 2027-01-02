@@ -859,6 +859,30 @@ func pickMMR(order []uuid.UUID, group map[uuid.UUID]string, content map[uuid.UUI
 	return out
 }
 
+// ExplainResults copies the result rows so an opt-in explanation cannot
+// change a cached response. Overlap describes literal terms, not embeddings.
+func ExplainResults(query string, results []domain.SearchResult) []domain.SearchResult {
+	terms := retrievalTerms(query)
+	out := make([]domain.SearchResult, len(results))
+	copy(out, results)
+	for i := range out {
+		r := &out[i]
+		r.ProjectScope = "global"
+		if r.ProjectScoped {
+			r.ProjectScope = "project"
+		}
+		var hits []string
+		for word := range retrievalTerms(r.Content) {
+			if _, ok := terms[word]; ok && len(word) <= 80 {
+				hits = append(hits, word)
+			}
+		}
+		sort.Strings(hits)
+		r.Matched = hits[:min(len(hits), 16)]
+	}
+	return out
+}
+
 func retrievalTerms(text string) map[string]struct{} {
 	terms := make(map[string]struct{})
 	for _, term := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
@@ -1229,7 +1253,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 	}
 	rows, err := e.rlspool.Query(ctx, `SELECT m.id, m.content, m.memory_type, m.created_at, m.asset_url, COALESCE(m.author_type,''), m.document_date,
 			m.event_date, m.session_id, (1 - (emb.embedding <=> $2))::REAL, m.valid_from,m.valid_until,COALESCE(m.fact_status,''),
-			`+attributionColumns+`,COALESCE(m.saved_by,'')
+			`+attributionColumns+`,COALESCE(m.saved_by,''),m.project_id IS NOT NULL
 		FROM memories m LEFT JOIN memory_embeddings emb ON emb.memory_id = m.id AND emb.dims = $3 AND emb.model = $4
 		`+authorJoins+`
 		WHERE m.id = ANY($1)`, ids, qvec, len(vec), model)
@@ -1245,7 +1269,7 @@ func (e *Engine) loadResults(ctx context.Context, ids []uuid.UUID, scores map[uu
 		var docDate *time.Time
 		var evDate *time.Time
 		var sessID *uuid.UUID
-		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &r.Evidence, &docDate, &evDate, &sessID, &r.Similarity, &r.ValidFrom, &r.ValidUntil, &r.FactStatus, &r.Scope, &r.Author, &r.SavedBy); err != nil {
+		if err := rows.Scan(&id, &r.Content, &r.MemoryType, &created, &r.AssetURL, &r.Evidence, &docDate, &evDate, &sessID, &r.Similarity, &r.ValidFrom, &r.ValidUntil, &r.FactStatus, &r.Scope, &r.Author, &r.SavedBy, &r.ProjectScoped); err != nil {
 			return nil, err
 		}
 		r.Evidence = evidence(r.Evidence)

@@ -304,7 +304,7 @@ export default function App() {
   };
 
   const search = async (query, mode) => {
-    const res = await api(apiBase, `/search?agent_id=${agentId}&query=${encodeURIComponent(query)}&mode=${mode}&limit=20`, { auth });
+    const res = await api(apiBase, `/search?agent_id=${agentId}&query=${encodeURIComponent(query)}&mode=${mode}&limit=20&explain=true`, { auth });
     notify("Searched", `“${query}” · ${res.results.length} ${res.results.length === 1 ? "result" : "results"}`);
     return res;
   };

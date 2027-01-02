@@ -57,6 +57,9 @@ func TestSearchPrefersTheCurrentProject(t *testing.T) {
 			if r.MemoryID == other.String() && project == "lookstay" {
 				t.Fatalf("another project's memory was returned: %s", r.Content)
 			}
+			if r.MemoryID != other.String() && r.ProjectScoped != (r.MemoryID == mine.String()) {
+				t.Fatalf("unexpected project scope for %s", r.MemoryID)
+			}
 			if r.MemoryID == mine.String() {
 				at = i
 			}
