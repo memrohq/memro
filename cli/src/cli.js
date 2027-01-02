@@ -96,6 +96,7 @@ Usage
   npx memro-cli deny <agent> [reason]
                              Refuse it; the reason goes to the agent as its instruction
   npx memro-cli board --web   Private read-only dashboard for offline mode
+                             Add --open to launch a browser or --stop to revoke this project’s links.
   npx memro-cli board --why   List holders, machines and lease expirations
   npx memro-cli board         A live board in the terminal: agents by machine, the
                              message feed, and a chat line to message an agent
@@ -367,6 +368,9 @@ export function parseArgs(argv) {
       opts.tokenBudget = Number(value);
     } else if (a === "--web" && opts.command === "board") {
       opts.web = true;
+    } else if (opts.command === "board" && (a === "--open" || a === "--stop")) {
+      if (opts.webAction) throw Error("Choose --open or --stop.");
+      opts.webAction = a;
     } else if (a === "--graph" && opts.command === "recall") {
       opts.graph = true;
     } else if (a === "--why" && ["board", "agents", "recall"].includes(opts.command)) {
@@ -1684,18 +1688,22 @@ async function boardTarget() {
   return target;
 }
 
-async function webBoard() {
+async function webBoard(action) {
+  const stop = action === "--stop";
   if (!offline()) throw Error("The local web board requires offline mode.");
   const target = await boardTarget();
   const response = await fetch(target.url + "/dashboard/ticket", {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(3000),
     headers: { Authorization: "Bearer " + target.token, "Content-Type": "application/json" },
-    body: JSON.stringify({ project_id: projectOf() || "" }),
+    body: JSON.stringify({ [stop ? "revoke_project" : "project_id"]: projectOf() || "" }),
   });
   const data = response.ok && await response.json();
-  if (!/^[a-f0-9]{64}$/.test(data?.ticket)) throw Error("Dashboard unavailable. " + restartOffline);
+  if (stop && data?.revoked === true) return console.log("Dashboard links revoked for this project. Local coordination is still running.");
+  if (stop || !/^[a-f0-9]{64}$/.test(data?.ticket)) throw Error("Dashboard unavailable. " + restartOffline);
   console.log("Private read-only link for 15 minutes. Do not share it.");
-  console.log(target.url + "/dashboard#" + data.ticket);
+  const link = target.url + "/dashboard#" + data.ticket;
+  console.log(link);
+  if (action === "--open") openBrowser(link);
 }
 
 /** Use one account snapshot and the same session reconciliation for the board views. */
@@ -2942,6 +2950,7 @@ async function runCommand(opts) {
     case "remember": return remember(opts);
     case "recall": return recall(opts);
     case "board":
+      if (opts.webAction && !opts.web) throw Error("Use memro board --web " + opts.webAction);
       if (opts.args.length) {
         if (opts.web || opts.why) throw Error("Choose --queue, --web or --why.");
         if (!opts.args.includes("--repo")) throw new Error("Use memro board --queue <owner/repo>.");
@@ -2950,7 +2959,7 @@ async function runCommand(opts) {
       }
       if (opts.web && opts.why) throw Error("Choose either --web or --why.");
       if (opts.why) return agents(opts);
-      if (opts.web) return webBoard();
+      if (opts.web) return webBoard(opts.webAction);
       if (!interactive()) return agents(opts);
       if (offline() && !otherServer(opts, loadCredentials())) {
         const { terminalBoard } = await import("./terminal-board.js");

@@ -160,12 +160,26 @@ Both clients also reconcile the active snapshot about once a second for
 file and inbox changes. Brief changes between snapshots can be missed.
 The account board retains its live stream and task controls.
 
-In offline mode, run `memro board --web` from a project. Open the printed
-private link on the same computer. It shows live agent sessions and file
-claims across the machine, plus up to ten current memories from this project
-and global notes. Outside a project only global notes appear. Use Refresh to
-update the view. Search shows normalized matching terms and the reported
-similarity. Similarity is a retrieval signal, not a probability of truth.
+From a project in offline mode, run `memro board --web --open` to launch
+the local dashboard. Use `memro board --web` for a private link without
+opening the browser. Standalone Blood prints the link. No account or
+second server is needed. The browser contacts only the local coordinator.
+
+- **Graph** shows up to 50 recent or matching notes. Select a node to see
+  its sources, recorded relationships and source lines. Use arrow keys
+  to pan, + and - to zoom, and Escape to clear a selection. Project and
+  global names stay separate. Outside a project only global notes appear.
+- **Memories** shows normalized matching terms, source IDs and similarity.
+  Similarity measures retrieval relevance, not the truth of the note.
+- **Timeline** sorts results by saved date. Pick a date to see what applied
+  then. **Context** previews the optional local MCP selection policy.
+- Expand **Agents and file claims** for the current machine. Refresh for
+  a new snapshot. A recorded assignment never creates a live claim.
+
+**End session** closes that link. `memro board --web --stop` revokes all
+links for the current project without stopping the coordinator. Open pages
+check their ticket every 15 seconds while active. Older links cannot
+fetch further data. A fresh command can issue a new link.
 
 The read-only link expires in 15 minutes or when the coordinator restarts.
 Keep it private. The page clears the fragment from the address bar and makes
@@ -189,8 +203,7 @@ repo. Save a project-specific copy from inside its repository if needed.
 ### Inspect connections in recall
 
 Run `memro recall --graph Checkout` to show relationships and source lines
-in the returned notes. With `memro board --web`, choose **Explore connections
-in these notes**. Select a name to filter its links within that project or
+in the returned notes. With `memro board --web`, open **Graph**. Select a name to filter its links within that project or
 global scope. Open the source to check the wording.
 
 For example, save these as separate lines in a note.

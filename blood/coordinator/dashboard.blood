@@ -79,16 +79,36 @@ priv fn dashboard(req: http.Request, id: u32, bound: u64, token: str, machine: s
     let tick = std.sys.Clock.now()
     if id == 17 {
         if !std.crypto.ct_eq(auth,"Bearer $token") { return error_reply(401,"unauthorized") }
+        if board_input(req,"revoke_project",200) is .Some(scope_to_close) {
+            let _ = std.sync.Shared.with_mutex(tickets,{ mut bank =>
+                bank.entries.retain { t => t.project != scope_to_close }
+                true
+            })
+            return http.Response.text(200,"{\"revoked\":true}").with_content_type("application/json")
+        }
         let scope = board_input(req,"project_id",200) ?? return error_reply(400,"expected project_id")
         return std.sync.Shared.with_mutex(tickets,{ mut bank => mint_ticket(mut bank,scope,tick) })
     }
     let project = std.sync.Shared.with_mutex(tickets,{ mut bank => ticket_scope(bank,auth,tick) }) ?? return error_reply(401,"unauthorized")
+    if board_input(req,"session",500) is .Some(action) {
+        if action == "close" {
+            let digest = std.enc.hex_str(std.crypto.sha256(auth[7..auth.len()]))
+            let _ = std.sync.Shared.with_mutex(tickets,{ mut bank =>
+                bank.entries.retain { t => !std.crypto.ct_eq(t.digest,digest) }
+                true
+            })
+        } else if action != "check" { return error_reply(400,"unknown action") }
+        return http.Response.text(200,"{\"ok\":true}").with_content_type("application/json")
+    }
     let preview = board_input(req,"context_query",500)
     let graph = board_input(req,"graph_query",500)
     let query = preview ?? graph ?? board_input(req,"query",500) ?? return error_reply(400,"expected query")
     let args: Map<str,std.json.Value> = Map.new()
     args.insert("query",string(query.trim()))
-    if graph.is_some() { args.insert("graph",string("true")) }
+    if graph.is_some() {
+        args.insert("graph",string("true"))
+        args.insert("limit",string("50"))
+    }
     args.insert("project_id",string(project))
     let now = (std.time.wall_ns()/1000000).to_u64()
     let result = std.sync.Shared.with_mutex(memory,{ mut mem =>
@@ -145,6 +165,14 @@ priv fn board_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     let server = endpoint(home) ?? return 1
     let project = std.sys.Env.var_non_empty("MEMRO_PROJECT") ?? ""
     if args[0] == "recall" { return recall_why(server,project,args)? }
+    if args.len() == 3 && args[1] == "--web" && args[2] == "--stop" {
+        let command: Map<str,str> = Map.new()
+        command.insert("revoke_project",project)
+        let result = LocalClient.exchange(server,"/dashboard/ticket",std.json.encode(command))
+        if (result.get("revoked") ?? .Null) != .Bool(true) { return 1 }
+        std.sys.Stdio.write_out("Dashboard links revoked for this project. Local coordination is still running.\n")?
+        return 0
+    }
     if args.len() != 2 { return 2 }
     if args[1] == "--why" { return board_why(server)? }
     if args[1] != "--web" { return 2 }

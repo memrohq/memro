@@ -122,6 +122,20 @@ for (const [name,binary] of engines) test(name + " offline dashboard is scoped, 
   assert.equal(JSON.parse(recent.text).results.length,2);
   const outside = JSON.parse((await request(mint,token,{project_id:""})).text).ticket;
   assert.equal(JSON.parse((await request(view,outside,query)).text).results.length,1);
+  const second = JSON.parse((await request(mint,token,scope)).text).ticket;
+  const ping = key => request(view,key,{session:"check"});
+  assert.equal((await request(view,ticket,{session:"close",query:""})).code,400);
+  assert.equal((await request(mint,ticket,{revoke_project:"shop"})).code,401);
+  assert.equal((await request(view,ticket,{session:"close"})).code,200);
+  assert.equal((await ping(ticket)).code,401);
+  assert.equal((await ping(second)).code,200);
+  assert.equal((await request(mint,token,{revoke_project:"shop"},foreign)).code,403);
+  assert.equal((await request(mint,token,{revoke_project:"shop"})).code,200);
+  assert.equal((await ping(second)).code,401);
+  assert.equal((await ping(outside)).code,200);
+  assert.equal((await request("/coordination/active", token)).code,200);
+  const reopened = JSON.parse((await request(mint,token,scope)).text).ticket;
+  assert.equal((await ping(reopened)).code,200);
 });
 
 for (const [name,binary] of engines) test(name + " graph is opt-in and cites only the project's visible notes", async t => {
@@ -261,6 +275,11 @@ test("terminal explanations use actual matching terms and don't change ordinary 
   const link = await run("board", "--web");
   assert.ok(link.includes("http://127.0.0.1:" + port + "/dashboard#"));
   assert.ok(!link.includes(token));
+  const ticket = link.trim().split("#").at(-1);
+  assert.match(await run("board","--web","--stop"),/revoked/);
+  assert.equal((await request("/dashboard/view",ticket,{query:""})).code,401);
+  assert.match(await run("recall","checkout"),/Checkout previews/);
+  await assert.rejects(run("board","--stop"),/--web/);
 });
 
 test("ticket expiration and malformed input never expose the underlying coordinator", async t => {
