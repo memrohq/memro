@@ -84,9 +84,11 @@ priv fn dashboard(req: http.Request, id: u32, bound: u64, token: str, machine: s
     }
     let project = std.sync.Shared.with_mutex(tickets,{ mut bank => ticket_scope(bank,auth,tick) }) ?? return error_reply(401,"unauthorized")
     let preview = board_input(req,"context_query",500)
-    let query = preview ?? board_input(req,"query",500) ?? return error_reply(400,"expected query")
+    let graph = board_input(req,"graph_query",500)
+    let query = preview ?? graph ?? board_input(req,"query",500) ?? return error_reply(400,"expected query")
     let args: Map<str,std.json.Value> = Map.new()
     args.insert("query",string(query.trim()))
+    if graph.is_some() { args.insert("graph",string("true")) }
     args.insert("project_id",string(project))
     let now = (std.time.wall_ns()/1000000).to_u64()
     let result = std.sync.Shared.with_mutex(memory,{ mut mem =>
@@ -103,7 +105,7 @@ priv fn dashboard(req: http.Request, id: u32, bound: u64, token: str, machine: s
 // Read the snapshot directly. The normal active route can commit cleanup.
 // Only these fields are visible, including for imported or older notes.
 priv fn board_response(dir: str, machine: str, now: u64, hits: Vec<Map<str,std.json.Value>>,
-    context: Option<std.json.Value> = .None) -> http.Response needs { std.sys.Fs } {
+    context: Option<std.json.Value> = .None, graph: bool = false, historical: bool = false) -> http.Response needs { std.sys.Fs } {
     let state = read<Snapshot>(std.path.join(dir,"local-state.json"),.{}) ?? return error_reply(503,"state unavailable")
     if !valid(state) { return error_reply(503,"state unavailable") }
     // The presence lease can follow its file claims in the snapshot.
@@ -123,6 +125,9 @@ priv fn board_response(dir: str, machine: str, now: u64, hits: Vec<Map<str,std.j
         let row: Map<str,std.json.Value> = Map.new()
         for k in ["id","content","project_id","saved_by","created_at"] { row.insert(k.clone(),string(field(hit,k))) }
         for k in ["similarity","matched","score"] { row.insert(k.clone(),hit.get(k) ?? .Null) }
+        if graph {
+            row.insert("links",std.json.Value.parse(std.json.encode(current_coding_links(hit,now,historical))) ?? return error_reply(500,"encoding"))
+        }
         notes.push(move row)
     }
     let out: Map<str,std.json.Value> = Map.new()
@@ -134,7 +139,7 @@ priv fn board_response(dir: str, machine: str, now: u64, hits: Vec<Map<str,std.j
     http.Response.json(200,out)
 }
 
-priv fn board_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, LocalClient } fails { std.sys.IoError } {
+priv fn board_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, LocalClient } fails { std.sys.IoError } {
     let home = std.sys.Env.var_non_empty("MEMRO_HOME") ?? return 2
     if std.sys.Env.var_non_empty("MEMRO_API_KEY") is .Some(_) || std.sys.Env.var_non_empty("MEMRO_API_URL") is .Some(_) { return 2 }
     let server = endpoint(home) ?? return 1

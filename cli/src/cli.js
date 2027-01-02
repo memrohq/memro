@@ -72,7 +72,7 @@ Usage
   npx memro-cli mcp          Serve offline memory and coordination over stdio
   npx memro-cli remember "<fact>"
                              Keep a fact for this project (on this machine when offline)
-  npx memro-cli recall [--ids] [--sources] [--why] [--token-budget N] <query>
+  npx memro-cli recall [--ids] [--sources] [--why] [--graph] [--token-budget N] <query>
                              Show matching memories. Add --sources for origin, --why for match details.
   memro share --team <id> --project <id> | --topic <name> | --all
                              Preview personal memories, then confirm or undo a batch
@@ -367,6 +367,8 @@ export function parseArgs(argv) {
       opts.tokenBudget = Number(value);
     } else if (a === "--web" && opts.command === "board") {
       opts.web = true;
+    } else if (a === "--graph" && opts.command === "recall") {
+      opts.graph = true;
     } else if (a === "--why" && ["board", "agents", "recall"].includes(opts.command)) {
       opts.why = true;
     } else if (a === "--sources" && opts.command === "recall") {
@@ -2557,11 +2559,18 @@ async function recall(opts) {
   }
   if (!results.length) return console.log("Nothing remembered about that yet.");
   const display = local ? (await import("./local-search.js")).searchableContent : text => text;
+  const links = opts.graph ? (await import("./coding-graph.js")).currentCodingLinks : null;
   const annotated = local ? (await import("./memory-staleness.js")).markStale({results}, project).results : results;
   for (const m of annotated) {
     const date = String(m.event_date || m.created_at || "").slice(0, 10) || "undated";
     const id = m.id ?? m.memory_id;
     console.log(`${opts.ids && id ? id + "  " : ""}${date}  ${display(m.content)}`);
+    if (links && id) {
+      for (const edge of links(m, query)) {
+        console.log(ui.c.dim("  ↳ " + edge.from + " → " + edge.relation + " → " + edge.to +
+          " · memory " + terminalLabel(id) + " · line " + edge.line));
+      }
+    }
     if (local && m.contradiction) {
       const { relative, content, id: source } = m.contradiction;
       if (opts.why && source) console.log(ui.c.dim("  ↳ Conflicting memory " + terminalLabel(source)));
